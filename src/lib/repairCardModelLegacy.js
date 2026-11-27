@@ -487,6 +487,7 @@ export function buildRepairCard(item = {}) {
 
   return {
     rule,
+    ...(copy.optionalRedirectShortcut ? { optionalRedirectShortcut: true } : {}),
     priority,
     actionPriority: canonicalNeedsVerification ? "review" : actionPriority,
     status: lower(item?.status || item?.user_status || item?.original?.status || item?.original?.user_status),

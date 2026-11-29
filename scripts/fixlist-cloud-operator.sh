@@ -61,6 +61,8 @@ ADMISSION_DRAIN_POLL_SECONDS="${ADMISSION_DRAIN_POLL_SECONDS:-5}"
 
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 OPERATOR_TMP=""
+# A temporary directory alone does not establish successful client preparation.
+OPERATOR_CLIENT_READY=0
 RUNTIME_PROBE_TMP=""
 
 if [[ -n "$LEGACY_ACCESS" && "$OPERATION" != acceptance-only ]]; then
@@ -924,18 +926,19 @@ assert_serving() {
 prepare_operator_client() {
   local service_json metadata
   if [[ -n "$OPERATOR_TMP" ]]; then
+    [[ "$OPERATOR_CLIENT_READY" == 1 ]] || return 1
     return 0
   fi
 
-  OPERATOR_TMP="$(mktemp -d)"
-  chmod 700 "$OPERATOR_TMP"
+  OPERATOR_TMP="$(mktemp -d)" || return 1
+  chmod 700 "$OPERATOR_TMP" || return 1
   service_json="$OPERATOR_TMP/coordinator.json"
   metadata="$OPERATOR_TMP/operator-metadata"
 
   gcloud run services describe "$ADMISSION_COORDINATOR_SERVICE" \
-    --region="$GCP_REGION" --project="$GCP_PROJECT" --format=json > "$service_json"
+    --region="$GCP_REGION" --project="$GCP_PROJECT" --format=json > "$service_json" || return 1
 
-  python3 - "$service_json" "$metadata" <<'PY'
+  python3 - "$service_json" "$metadata" <<'PY' || return 1
 import json, sys
 
 source, output = sys.argv[1:]
@@ -958,10 +961,10 @@ with open(output, "w", encoding="utf-8") as handle:
     handle.write("\n".join([url, operator_sa, audience, secret_name, secret_version]) + "\n")
 PY
 
-  mapfile -t _operator_metadata < "$metadata"
+  mapfile -t _operator_metadata < "$metadata" || return 1
   if [[ ${#_operator_metadata[@]} -ne 5 ]]; then
     echo "Coordinator operator metadata is incomplete." >&2
-    exit 2
+    return 2
   fi
   COORDINATOR_OPERATOR_URL="${_operator_metadata[0]}"
   COORDINATOR_OPERATOR_SERVICE_ACCOUNT="${_operator_metadata[1]}"
@@ -971,7 +974,7 @@ PY
 
   if [[ "$COORDINATOR_OPERATOR_SERVICE_ACCOUNT" != "${GCP_OPERATOR_SERVICE_ACCOUNT:-}" ]]; then
     echo "Refusing operator request: authenticated workflow identity does not match coordinator policy." >&2
-    exit 2
+    return 2
   fi
   # The identity token is minted before the coordinator is read, so the audience
   # it was bound to is checked against the one the coordinator actually
@@ -979,7 +982,7 @@ PY
   # coordinator and is refused as a bare 401, naming nothing.
   if [[ "$COORDINATOR_OPERATOR_AUDIENCE" != "${FIXLIST_OPERATOR_TOKEN_AUDIENCE:-}" ]]; then
     echo "Refusing operator request: minted token audience does not match coordinator policy." >&2
-    exit 2
+    return 2
   fi
 
   # Secret material is written only to a mode-600 temporary file and is never
@@ -989,9 +992,10 @@ PY
   umask 077
   gcloud secrets versions access "$COORDINATOR_OPERATOR_SECRET_VERSION" \
     --secret="$COORDINATOR_OPERATOR_SECRET" --project="$GCP_PROJECT" \
-    > "$OPERATOR_TMP/operator-key"
-  test -s "$OPERATOR_TMP/operator-key"
-  chmod 600 "$OPERATOR_TMP/operator-key"
+    > "$OPERATOR_TMP/operator-key" || return 1
+  test -s "$OPERATOR_TMP/operator-key" || return 1
+  chmod 600 "$OPERATOR_TMP/operator-key" || return 1
+  OPERATOR_CLIENT_READY=1
 }
 
 write_barrier_payload() {
@@ -1072,18 +1076,21 @@ PY
 
 call_barrier_operator() {
   local operation="$1" path="$2" body response timestamp signature token code error_code
-  prepare_operator_client
+  # Never allow a prior response to stand in for this request.
+  BARRIER_RESPONSE_FILE=""
+  prepare_operator_client || return 1
   # prepare_operator_client disables inherited xtrace before credential access;
   # keep it disabled through signature derivation, token minting, and cleanup.
   set +x
   body="$OPERATOR_TMP/${operation}-body.json"
   response="$OPERATOR_TMP/${operation}-response.json"
+  rm -f "$response" || return 1
   if [[ "$operation" == "acceptance_only" || "$operation" == "start_500_pilot" || "$operation" == "open_public_150" || "$operation" == "start_eligible_500" ]]; then
-    write_acceptance_payload "$body" "$operation"
+    write_acceptance_payload "$body" "$operation" || return 1
   else
-    write_barrier_payload "$operation" "$body"
+    write_barrier_payload "$operation" "$body" || return 1
   fi
-  timestamp="$(date +%s)"
+  timestamp="$(date +%s)" || return 1
   signature="$(python3 - "$OPERATOR_TMP/operator-key" "$body" "$timestamp" \
     "$ADMISSION_OPERATOR_DERIVATION_LABEL" <<'PY'
 import hashlib, hmac, sys
@@ -1094,7 +1101,7 @@ body = open(body_path, "rb").read()
 derived = hmac.new(root, label.encode("utf-8"), hashlib.sha256).digest()
 print(hmac.new(derived, timestamp.encode("ascii") + b"\n" + body, hashlib.sha256).hexdigest())
 PY
-)"
+)" || return 1
   token="${FIXLIST_OPERATOR_ID_TOKEN:-}"
   if [[ -z "$token" ]]; then
     echo "Refusing operator request: coordinator operator identity token is unavailable." >&2
@@ -1108,7 +1115,12 @@ PY
     --header "authorization: Bearer ${token}" \
     --header "x-fixlist-operator-timestamp: ${timestamp}" \
     --header "x-fixlist-operator-signature: ${signature}" \
-    --data-binary "@${body}")"
+    --data-binary "@${body}")" || {
+    token=""
+    signature=""
+    echo "Coordinator operator transport failed; refusing unverified response." >&2
+    return 1
+  }
   token=""
   signature=""
 
@@ -1312,8 +1324,8 @@ PY
 
 read_barrier_status() {
   BARRIER_EXPECTED_PRIOR_MODE="closed"
-  call_barrier_operator status "$ADMISSION_BARRIER_STATUS_PATH"
-  parse_barrier_response status
+  call_barrier_operator status "$ADMISSION_BARRIER_STATUS_PATH" || return 1
+  parse_barrier_response status || return 1
 }
 
 wait_for_barrier_drain() {
@@ -1321,7 +1333,7 @@ wait_for_barrier_drain() {
   deadline=$(( $(date +%s) + ADMISSION_DRAIN_TIMEOUT_SECONDS ))
   while true; do
     BARRIER_EXPECTED_GENERATION="$BARRIER_GENERATION"
-    read_barrier_status
+    read_barrier_status || return 1
     if [[ "$BARRIER_MODE" != "closed" ]]; then
       echo "Barrier left closed mode during drain; refusing cutover." >&2
       return 1
@@ -1351,34 +1363,46 @@ scheduler_state() {
 }
 
 require_drain_plane_live() {
-  [[ "$(queue_state "$CLOUD_TASKS_QUEUE")" == "RUNNING" ]] \
+  local state
+  state="$(queue_state "$CLOUD_TASKS_QUEUE")" || return 1
+  [[ "$state" == "RUNNING" ]] \
     || { echo "Main queue must be RUNNING while barrier obligations drain." >&2; return 1; }
-  [[ "$(queue_state "$CLOUD_TASKS_DRAIN_QUEUE")" == "RUNNING" ]] \
+  state="$(queue_state "$CLOUD_TASKS_DRAIN_QUEUE")" || return 1
+  [[ "$state" == "RUNNING" ]] \
     || { echo "Drain queue must be RUNNING while barrier obligations drain." >&2; return 1; }
-  [[ "$(scheduler_state)" == "ENABLED" ]] \
+  state="$(scheduler_state)" || return 1
+  [[ "$state" == "ENABLED" ]] \
     || { echo "Reconciliation scheduler must be ENABLED while obligations drain." >&2; return 1; }
 }
 
 pause_queue_checked() {
-  gcloud tasks queues pause "$1" --location="$GCP_REGION" --project="$GCP_PROJECT" >/dev/null
-  [[ "$(queue_state "$1")" == "PAUSED" ]]
+  local state
+  gcloud tasks queues pause "$1" --location="$GCP_REGION" --project="$GCP_PROJECT" >/dev/null || return 1
+  state="$(queue_state "$1")" || return 1
+  [[ "$state" == "PAUSED" ]]
 }
 
 resume_queue_checked() {
-  gcloud tasks queues resume "$1" --location="$GCP_REGION" --project="$GCP_PROJECT" >/dev/null
-  [[ "$(queue_state "$1")" == "RUNNING" ]]
+  local state
+  gcloud tasks queues resume "$1" --location="$GCP_REGION" --project="$GCP_PROJECT" >/dev/null || return 1
+  state="$(queue_state "$1")" || return 1
+  [[ "$state" == "RUNNING" ]]
 }
 
 pause_scheduler_checked() {
+  local state
   gcloud scheduler jobs pause "$STANDARD150_RECONCILER_JOB" \
-    --location="$GCP_REGION" --project="$GCP_PROJECT" >/dev/null
-  [[ "$(scheduler_state)" == "PAUSED" ]]
+    --location="$GCP_REGION" --project="$GCP_PROJECT" >/dev/null || return 1
+  state="$(scheduler_state)" || return 1
+  [[ "$state" == "PAUSED" ]]
 }
 
 resume_scheduler_checked() {
+  local state
   gcloud scheduler jobs resume "$STANDARD150_RECONCILER_JOB" \
-    --location="$GCP_REGION" --project="$GCP_PROJECT" >/dev/null
-  [[ "$(scheduler_state)" == "ENABLED" ]]
+    --location="$GCP_REGION" --project="$GCP_PROJECT" >/dev/null || return 1
+  state="$(scheduler_state)" || return 1
+  [[ "$state" == "ENABLED" ]]
 }
 
 emergency_pause_all() {
@@ -1423,8 +1447,8 @@ cutover_pause() {
 }
 
 require_closed_drained_barrier() {
-  require_barrier_inputs
-  read_barrier_status
+  require_barrier_inputs || return 1
+  read_barrier_status || return 1
   if [[ "$BARRIER_MODE" != "closed" || "$BARRIER_DRAIN_READY" != "true" \
     || "$BARRIER_CLAIMED_ACTIVE" != "0" || "$BARRIER_BOUND" != "0" \
     || "$BARRIER_LIVE_RECONCILIATIONS" != "0" ]]; then
@@ -1451,7 +1475,7 @@ cutover_resume() {
 }
 
 verify_zero_admission_obligations() {
-  require_closed_drained_barrier
+  require_closed_drained_barrier || return 1
   echo "ADMISSION_ZERO_OBLIGATIONS_VERIFIED generation=$BARRIER_GENERATION snapshot=$BARRIER_SNAPSHOT_ID expired_diagnostic=$BARRIER_CLAIMED_EXPIRED"
 }
 

@@ -93,6 +93,163 @@ def assert_python_envelope_crosses_v9_runtime(envelope, function_name):
         }
 
 
+def assert_complete_writer_recovers_preview_commit(envelope, scan):
+    """Physical writer and independent reader with a genuine Python-signed packet."""
+    root = Path(__file__).resolve().parents[2]
+    name = "persistDurableScanAuthorityV9"
+    package = root / "base44" / "functions" / name
+    build = (package / "generatedBuildId.js").read_text().split('FUNCTION_BUILD_ID = "')[1].split('"')[0]
+    activation = (package / "entry.ts").read_text().split('BASE44_RUNTIME_ACTIVATION_ID = "')[1].split('"')[0]
+    key = "integration-test-key"
+    packets = []
+    for nonce in ("4" * 32, "5" * 32, "6" * 32):
+        request = {
+            "protocol": "fixlist_worker_runtime_v1", "function_name": name,
+            "action": "invoke", "nonce": nonce, "issued_at": int(time.time()),
+            "expected_build_id": build, "expected_runtime_activation_id": activation,
+            "payload": envelope,
+        }
+        packets.append({"runtime_request": request, "runtime_proof": scan_job.create_authority_seal(request, key)})
+    script = r"""
+      import assert from 'node:assert/strict';
+      import {readFileSync} from 'node:fs';
+      import {pathToFileURL} from 'node:url';
+      import {resolve} from 'node:path';
+      import ts from 'typescript';
+      const {scan, packets, key} = JSON.parse(readFileSync(0,'utf8'));
+      const input = packets[0].runtime_request.payload, identity = input.identity;
+      const clone = structuredClone;
+      let run = {...scan,status:'reviewing',normalized_domain:identity.normalized_domain,
+        admission_access_id:'fixture_access',admission_release_state:'pending'};
+      const project = {id:identity.project_id,owner_user_id:identity.owner_user_id,website_url:scan.website_url};
+      let writes=0, previewWrites=0, releaseCalls=0;
+      const matches = (row,query) => Object.entries(query).every(([k,v])=>row[k]===v);
+      function table(prefix) {
+        const rows=new Map(); let count=0;
+        return {
+          get:async id=>clone(rows.get(id)??null),
+          filter:async query=>clone([...rows.values()].filter(row=>matches(row,query))),
+          create:async fields=>{writes++;const row={...clone(fields),id:prefix+(++count)};rows.set(row.id,row);return clone(row);},
+          update:async(id,fields)=>{assert.ok(rows.has(id));writes++;Object.assign(rows.get(id),clone(fields));return clone(rows.get(id));},
+          delete:async id=>{assert.ok(rows.delete(id));writes++;},
+        };
+      }
+      const entities={
+        ScanRun:{get:async id=>id===run.id?clone(run):null,
+          update:async(id,fields)=>{
+            assert.equal(id,run.id);writes++;Object.assign(run,clone(fields));
+            if(Object.hasOwn(fields,'customer_preview_proof') && ++previewWrites===1)
+              throw new Error('synthetic lost preview update response');
+            return clone(run);
+          }},
+        BusinessProject:{get:async id=>id===project.id?clone(project):null},
+        FixList:table('list_'),FixItem:table('item_'),
+      };
+      const email='fixture@example.test';
+      const access={id:'fixture_access',owner_user_id:identity.owner_user_id,user_email:email,
+        access_status:'active',has_full_access:true,plan_id:'standard150_lifetime',
+        grant_source:'manual_grant',app_id:'6a498732ec779dfaaeab0e53',granted_at:scan.started_at};
+      const secret=name=>({SCAN_EVIDENCE_SIGNING_KEY:key,
+        SCAN_ADMISSION_COORDINATOR_URL:'https://coordinator.example',BETA_SCAN_ADMISSION_ENABLED:'true'})[name]??'';
+      // No real outbound request: only the exact synthetic release endpoint is permitted.
+      globalThis.fetch=async(url,opts)=>{
+        assert.equal(url,'https://coordinator.example/release');
+        const payload=JSON.parse(opts.body);
+        assert.equal(payload.scan_id,identity.scan_id);
+        assert.equal(payload.owner_user_id,identity.owner_user_id);
+        assert.equal(payload.terminal_status,'complete');
+        releaseCalls++;
+        return Response.json({success:true,outcome:'released',scan_id:identity.scan_id,
+          request_id:identity.request_id,barrier_generation:scan.admission_barrier_generation,
+          claim_sequence:scan.admission_claim_sequence});
+      };
+      async function load(name,sdk){
+        const dir=pathToFileURL(resolve('base44/functions',name)+'/');
+        const source=readFileSync(new URL('entry.ts',dir),'utf8');
+        const paths=[...new Set([...source.matchAll(/from\s+["'](\.\/[^"']+)["']/g)].map(m=>m[1]))];
+        const modules=Object.fromEntries(await Promise.all(paths.map(async path=>[path,await import(new URL(path,dir))])));
+        const compiled=ts.transpileModule(source,{compilerOptions:{module:ts.ModuleKind.CommonJS,target:ts.ScriptTarget.ES2022}}).outputText;
+        let handler;
+        new Function('exports','require','Deno',compiled)({},name=>{
+          if(name.startsWith('npm:@base44/sdk@'))return {createClientFromRequest:sdk};
+          if(name==='base44:runtime')return {secrets:{get:secret}};
+          assert.ok(Object.hasOwn(modules,name),name);return modules[name];
+        },{serve:callback=>{handler=callback;},env:{get:()=>''}});
+        assert.equal(typeof handler,'function');return handler;
+      }
+      const writer=await load('persistDurableScanAuthorityV9',()=>({asServiceRole:{entities}}));
+      async function call(handler,name,body){
+        const response=await handler(new Request('https://base44.example/functions/'+name,{
+          method:'POST',headers:{'content-type':'application/json','X-FixList-Worker':'scan_job_worker_v1_cloud_tasks'},
+          body:JSON.stringify(body)}));
+        return {status:response.status,body:await response.json()};
+      }
+      const write=packet=>call(writer,'persistDurableScanAuthorityV9',packet);
+      const first=await write(packets[0]);
+      assert.equal(first.status,500,JSON.stringify(first.body));
+      assert.equal(first.body.error_code,'durable_authority_failed');
+      assert.equal(run.status,'complete');
+      assert.equal(run.staged_writer_request_proof,input.proof);
+      assert.match(run.customer_preview_proof,/^[0-9a-f]{64}$/);
+      assert.equal(run.admission_release_state,'pending');
+      assert.equal(releaseCalls,0);assert.equal(previewWrites,1);
+      const original=clone(run), lists=await entities.FixList.filter({}), items=await entities.FixItem.filter({});
+      assert.equal(lists.length,1);assert.equal(items.length,lists[0].total_fixes);
+      const recovered=await write(packets[1]);
+      assert.equal(recovered.status,200,JSON.stringify(recovered.body));
+      assert.equal(recovered.body.replayed,true);
+      assert.equal(recovered.body.fixListId,original.fix_list_id);
+      assert.equal(run.admission_release_state,'released');
+      for(const field of ['authority_proof','customer_preview_proof','customer_preview_payload'])
+        assert.equal(run[field],original[field]);
+      assert.equal(previewWrites,1);assert.equal(releaseCalls,1);
+      assert.deepEqual(await entities.FixList.filter({}),lists);
+      assert.deepEqual(await entities.FixItem.filter({}),items);
+      const after=writes, repeated=await write(packets[2]);
+      assert.equal(repeated.status,200,JSON.stringify(repeated.body));
+      assert.equal(repeated.body.replayed,true);assert.equal(releaseCalls,1);assert.equal(writes,after);
+      async function reopen(paid,caller=identity.owner_user_id){
+        const reader=await load('getCustomerScanResultV9',()=>({
+          auth:{me:async()=>({id:caller,email})},
+          asServiceRole:{entities:{...entities,Access:{filter:async query=>paid&&matches(access,query)?[clone(access)]:[]}}},
+        }));
+        return call(reader,'getCustomerScanResultV9',{action:'get',scan_id:identity.scan_id});
+      }
+      const full=await reopen(true), preview=await reopen(false);
+      for(const customer of [full,preview]){
+        assert.equal(customer.status,200,JSON.stringify(customer.body));
+        assert.equal(customer.body.authority_verified,true);
+        assert.equal(customer.body.fix_list_id,original.fix_list_id);
+        assert.equal(JSON.stringify(customer.body).includes(input.proof),false);
+        assert.equal(JSON.stringify(customer.body).includes('staged_writer_request_proof'),false);
+      }
+      assert.equal(full.body.access,'full');assert.equal(full.body.run.page_cap,150);
+      assert.equal(full.body.fixItems.length,items.length);
+      assert.equal(preview.body.access,'preview');assert.ok(preview.body.fixItems.length<=2);
+      assert.equal((await reopen(true,'foreign_owner')).status,404);
+      assert.equal(writes,after);
+      console.log(JSON.stringify([first,recovered,repeated].map(row=>({status:row.status,receipt:row.body._worker_runtime}))));
+    """
+    checked = subprocess.run(
+        ["node", "--input-type=module", "-e", script],
+        input=json.dumps({"scan": scan, "packets": packets, "key": key}),
+        text=True, capture_output=True, cwd=root, timeout=60,
+    )
+    assert checked.returncode == 0, checked.stderr
+    results = json.loads(checked.stdout)
+    assert [row["status"] for row in results] == [500, 200, 200]
+    for packet, result in zip(packets, results, strict=True):
+        receipt = result["receipt"]
+        assert receipt["proof"] == scan_job.create_authority_seal(receipt["receipt"], key)
+        assert receipt["receipt"] == {
+            "protocol": "fixlist_worker_runtime_v1", "function_name": name,
+            "action": "invoke", "nonce": packet["runtime_request"]["nonce"],
+            "build_id": build, "runtime_activation_id": activation,
+            "release_fingerprint": json.loads((root / "data/beta-crawler-revision.json").read_text())["fingerprint"],
+            "http_status": result["status"],
+        }
+
+
 @pytest.mark.asyncio
 async def test_rate_limited_stage_finalizes_saved_evidence_without_more_requests(mock_network, monkeypatch):
     origin = "https://staged-throttle.example"
@@ -336,6 +493,7 @@ async def test_staged_scan_commits_batches_under_signed_contact_grants(mock_netw
     assert envelope["scan"]["result_ready_at"] == result["result_ready_at"]
     if page_cap == 150:
         assert_python_envelope_crosses_v9_runtime(envelope, "persistDurableScanAuthorityV9")
+        assert_complete_writer_recovers_preview_commit(envelope, scan)
     (tmp_path / f"completion-{page_cap}.json").write_text(json.dumps(envelope))
     script = """
       import assert from 'node:assert/strict';

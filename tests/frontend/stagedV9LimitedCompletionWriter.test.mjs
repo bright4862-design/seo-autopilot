@@ -17,6 +17,21 @@ const compiled = ts.transpileModule(source, {
   compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 },
 }).outputText;
 const load = new Function("exports", "require", "Deno", "fetch", compiled);
+// Independently execute the current customer reader, not the writer's proof helper.
+const readerUrl = new URL("../../base44/functions/getCustomerScanResultV9/", import.meta.url);
+const readerPaths = [
+  "./comparisonReader.js", "./comparisonGateway.js", "./limitedResultIntegrity.js",
+  "./projection.js", "./generatedReleaseContract.js", "./generatedBuildId.js",
+  "./releaseCompatibility.js", "./customerPreviewSeal.js",
+];
+const readerModules = Object.fromEntries(await Promise.all(readerPaths.map(async path => [
+  path, await import(new URL(path, readerUrl)),
+])));
+const readerCompiled = ts.transpileModule(readFileSync(new URL("entry.ts", readerUrl), "utf8"), {
+  compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 },
+}).outputText;
+const loadReader = new Function("exports", "require", "Deno", readerCompiled);
+
 const key = "limited-completion-test-key";
 const startedAt = "2025-11-11T12:00:00.000Z";
 const readyAt = "2025-11-11T12:03:47.521Z";
@@ -119,6 +134,38 @@ function writerFixture(scanOverrides = {}, coordinator = null) {
     alterRun(fields) { Object.assign(run, fields); },
     alterList(fields) { Object.assign(fixList, fields); },
     alterItem(fields) { Object.assign(fixItems[0], fields); },
+    async reopen({ caller = identity.owner_user_id, paid = true } = {}) {
+      const email = "fixture@example.test";
+      const access = {
+        id: "access_fixture", owner_user_id: identity.owner_user_id, user_email: email,
+        access_status: "active", has_full_access: true, plan_id: "standard150_lifetime",
+        grant_source: "manual_grant", app_id: "6a498732ec779dfaaeab0e53", granted_at: startedAt,
+      };
+      const readerDependencies = {
+        ...readerModules,
+        "npm:@base44/sdk@0.8.41": { createClientFromRequest: () => ({
+          auth: { me: async () => ({ id: caller, email }) },
+          asServiceRole: { entities: {
+            ...entities,
+            BusinessProject: { get: async id => id === identity.project_id
+              ? { id, owner_user_id: identity.owner_user_id, website_url: "https://example.test/" } : null },
+            Access: { filter: async query => paid && Object.entries(query).every(([k, v]) => access[k] === v)
+              ? [structuredClone(access)] : [] },
+          } },
+        }) },
+        "base44:runtime": { secrets: { get: name => name === "SCAN_EVIDENCE_SIGNING_KEY" ? key : "" } },
+      };
+      let reader;
+      loadReader({}, name => {
+        assert.ok(Object.hasOwn(readerDependencies, name), `Unexpected reader dependency: ${name}`);
+        return readerDependencies[name];
+      }, { serve: callback => { reader = callback; }, env: { get: () => "" } });
+      const response = await reader(new Request("https://base44.example/functions/getCustomerScanResultV9", {
+        method: "POST", headers: { "content-type": "application/json" },
+        body: JSON.stringify({ action: "get", scan_id: identity.scan_id }),
+      }));
+      return { status: response.status, body: await response.json() };
+    },
     async post(body) {
       const response = await handler(new Request("https://base44.example/functions/persistLimitedScanResultV9", {
         method: "POST",
@@ -298,4 +345,49 @@ test("V9 limited persistence seals the unconfirmed target cooldown with the save
   const replay = await fixture.post(input);
   assert.equal(replay.body.replayed, true);
   assert.equal(replay.body.scanRun.result_integrity_proof, run.result_integrity_proof);
+});
+
+test("Standard 150 limited replay reopens through the independent customer handler without exposing private proof", async () => {
+  const scope = { scan_mode: "standard_150", page_cap: 150 };
+  const fixture = writerFixture({
+    ...scope, website_url: "https://example.test/", normalized_domain: identity.normalized_domain,
+  });
+  const input = await envelope(readyAt, { ...scope, pages_found: 150 }, {
+    recommendations: [{ fix_id: "fixture_fix", issue_title: "Fix a page title" }],
+  });
+  // Discard the first acknowledgement: durable rows, not a cached writer reply,
+  // are the source of truth for the replay and the separate authenticated reader.
+  assert.equal((await fixture.post(input)).status, 200);
+  const writes = fixture.writes;
+  const replay = await fixture.post(input);
+  assert.equal(replay.status, 200, JSON.stringify(replay.body));
+  assert.equal(replay.body.replayed, true);
+  assert.equal(fixture.writes, writes);
+
+  const reopened = await fixture.reopen();
+  assert.equal(reopened.status, 200, JSON.stringify(reopened.body));
+  assert.equal(reopened.body.result_integrity_verified, true);
+  assert.equal(reopened.body.authority_verified, false);
+  assert.equal(reopened.body.fix_list_id, replay.body.fixListId);
+  assert.equal(reopened.body.run.page_cap, 150);
+  assert.equal(reopened.body.fixItems.length, 1);
+  assert.equal(reopened.body.fixItems[0].issue_title, "Fix a page title");
+
+  const unpaid = await fixture.reopen({ paid: false });
+  assert.equal(unpaid.status, 200);
+  assert.equal(unpaid.body.result_integrity_verified, false);
+  assert.deepEqual(unpaid.body.fixItems, []);
+  const foreign = await fixture.reopen({ caller: "another_owner" });
+  assert.equal(foreign.status, 404);
+  for (const result of [reopened, unpaid, foreign]) {
+    const serialized = JSON.stringify(result.body);
+    assert.equal(serialized.includes("staged_writer_request_proof"), false);
+    assert.equal(serialized.includes(input.proof), false);
+  }
+
+  fixture.alterItem({ issue_title: "changed after signing" });
+  const tampered = await fixture.reopen();
+  assert.equal(tampered.status, 409);
+  assert.equal(tampered.body.error_code, "limited_result_invalid");
+  assert.equal(fixture.writes, writes);
 });

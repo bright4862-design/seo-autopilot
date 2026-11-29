@@ -325,3 +325,83 @@ done
             assert calls == ["describe"]
         else:
             assert calls == ["describe", "secret"]
+
+
+@pytest.mark.parametrize("direction", ["pause", "resume"])
+@pytest.mark.parametrize("fault", ["healthy", "mutation", "describe", "post_mutation_describe", "wrong_state"])
+@pytest.mark.parametrize("target", ["main", "drain", "scheduler"])
+def test_cutover_cloud_controls_require_successful_command_and_state(tmp_path, direction, fault, target):
+    """Real cutover and queue/scheduler helpers; only cloud and barrier are stubbed."""
+    source = OPERATOR.read_text(encoding="utf-8")
+    helpers = source[source.index("queue_state() {"):
+                     source.index("verify_zero_admission_obligations() {")]
+    harness = "set -euo pipefail\n" + helpers + r"""
+FIXTURE="$1"; DIRECTION="$2"; FAULT="$3"; TARGET="$4"
+GCP_REGION=fixture; GCP_PROJECT=fixture
+CLOUD_TASKS_QUEUE=main; CLOUD_TASKS_DRAIN_QUEUE=drain
+STANDARD150_RECONCILER_JOB=scheduler
+SOURCE_SHA=fixture; BARRIER_EXPECTED_GENERATION=7
+BARRIER_GENERATION=7; BARRIER_MODE=closed; BARRIER_SNAPSHOT_ID=fixture
+ADMISSION_BARRIER_CLOSE_PATH=/fixture
+require_exact_main_owner_source() { :; }
+require_confirmation() { :; }
+require_barrier_inputs() { :; }
+call_barrier_operator() { printf 'barrier:%s\n' "$1"; }
+parse_barrier_response() { :; }
+wait_for_barrier_drain() { :; }
+require_closed_drained_barrier() { :; }
+for name in main drain scheduler; do
+  state=RUNNING; [[ "$name" != scheduler ]] || state=ENABLED
+  [[ "$DIRECTION" != resume ]] || state=PAUSED
+  printf '%s' "$state" > "$FIXTURE/$name"
+done
+gcloud() {
+  local action="$3" name="$4" state
+  printf '%s:%s\n' "$action" "$name" >> "$FIXTURE/calls"
+  case "$action" in
+    pause|resume)
+      state=PAUSED
+      if [[ "$action" == resume ]]; then
+        state=RUNNING; [[ "$name" != scheduler ]] || state=ENABLED
+      fi
+      printf '%s' "$state" > "$FIXTURE/$name"
+      if [[ "$name" == "$TARGET" && "$FAULT" == mutation && "$action" == "$DIRECTION" ]]; then return 17; fi
+      ;;
+    describe)
+      state="$(cat "$FIXTURE/$name")"
+      if [[ "$name" == "$TARGET" && "$FAULT" == wrong_state ]]; then printf UNKNOWN; return 0; fi
+      printf '%s' "$state"
+      if [[ "$name" == "$TARGET" ]]; then
+        if [[ "$FAULT" == describe ]]; then return 18; fi
+        if [[ "$FAULT" == post_mutation_describe ]] &&
+          { [[ "$DIRECTION" == pause && "$state" == PAUSED ]] ||
+            [[ "$DIRECTION" == resume && "$state" != PAUSED ]]; }; then return 18; fi
+      fi
+      ;;
+    *) return 99 ;;
+  esac
+  return 0
+}
+cutover_"$DIRECTION"
+"""
+    proc = subprocess.run(["bash", "-c", harness, "fixture", str(tmp_path), direction, fault, target],
+                          capture_output=True, text=True, timeout=10)
+    calls = (tmp_path / "calls").read_text().splitlines()
+    marker = ("STANDARD150_CUTOVER_PAUSED" if direction == "pause"
+              else "STANDARD150_DRAIN_PLANE_RESUMED_CLAIMS_CLOSED")
+    if fault == "healthy":
+        assert proc.returncode == 0, proc.stdout + proc.stderr
+        assert marker in proc.stdout
+        order = ["main", "drain", "scheduler"] if direction == "pause" else ["scheduler", "drain", "main"]
+        assert [x for x in calls if x.startswith(direction + ":")] == [f"{direction}:{name}" for name in order]
+    else:
+        assert proc.returncode != 0, proc.stdout + proc.stderr
+        assert marker not in proc.stdout
+        if direction == "pause" and fault in {"describe", "wrong_state"}:
+            # Failed initial read: do not close the barrier or mutate any controls.
+            assert "barrier:close" not in proc.stdout
+            assert all(x.startswith("describe:") for x in calls)
+        else:
+            # Actual emergency helper drives all controls to PAUSED in fixed order.
+            assert calls[-3:] == ["pause:main", "pause:drain", "pause:scheduler"]
+            assert all((tmp_path / name).read_text() == "PAUSED" for name in ("main", "drain", "scheduler"))

@@ -61,6 +61,8 @@ ADMISSION_DRAIN_POLL_SECONDS="${ADMISSION_DRAIN_POLL_SECONDS:-5}"
 
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 OPERATOR_TMP=""
+# A temporary directory alone does not establish successful client preparation.
+OPERATOR_CLIENT_READY=0
 RUNTIME_PROBE_TMP=""
 
 if [[ -n "$LEGACY_ACCESS" && "$OPERATION" != acceptance-only ]]; then
@@ -924,18 +926,19 @@ assert_serving() {
 prepare_operator_client() {
   local service_json metadata
   if [[ -n "$OPERATOR_TMP" ]]; then
+    [[ "$OPERATOR_CLIENT_READY" == 1 ]] || return 1
     return 0
   fi
 
-  OPERATOR_TMP="$(mktemp -d)"
-  chmod 700 "$OPERATOR_TMP"
+  OPERATOR_TMP="$(mktemp -d)" || return 1
+  chmod 700 "$OPERATOR_TMP" || return 1
   service_json="$OPERATOR_TMP/coordinator.json"
   metadata="$OPERATOR_TMP/operator-metadata"
 
   gcloud run services describe "$ADMISSION_COORDINATOR_SERVICE" \
-    --region="$GCP_REGION" --project="$GCP_PROJECT" --format=json > "$service_json"
+    --region="$GCP_REGION" --project="$GCP_PROJECT" --format=json > "$service_json" || return 1
 
-  python3 - "$service_json" "$metadata" <<'PY'
+  python3 - "$service_json" "$metadata" <<'PY' || return 1
 import json, sys
 
 source, output = sys.argv[1:]
@@ -958,10 +961,10 @@ with open(output, "w", encoding="utf-8") as handle:
     handle.write("\n".join([url, operator_sa, audience, secret_name, secret_version]) + "\n")
 PY
 
-  mapfile -t _operator_metadata < "$metadata"
+  mapfile -t _operator_metadata < "$metadata" || return 1
   if [[ ${#_operator_metadata[@]} -ne 5 ]]; then
     echo "Coordinator operator metadata is incomplete." >&2
-    exit 2
+    return 2
   fi
   COORDINATOR_OPERATOR_URL="${_operator_metadata[0]}"
   COORDINATOR_OPERATOR_SERVICE_ACCOUNT="${_operator_metadata[1]}"
@@ -971,7 +974,7 @@ PY
 
   if [[ "$COORDINATOR_OPERATOR_SERVICE_ACCOUNT" != "${GCP_OPERATOR_SERVICE_ACCOUNT:-}" ]]; then
     echo "Refusing operator request: authenticated workflow identity does not match coordinator policy." >&2
-    exit 2
+    return 2
   fi
   # The identity token is minted before the coordinator is read, so the audience
   # it was bound to is checked against the one the coordinator actually
@@ -979,7 +982,7 @@ PY
   # coordinator and is refused as a bare 401, naming nothing.
   if [[ "$COORDINATOR_OPERATOR_AUDIENCE" != "${FIXLIST_OPERATOR_TOKEN_AUDIENCE:-}" ]]; then
     echo "Refusing operator request: minted token audience does not match coordinator policy." >&2
-    exit 2
+    return 2
   fi
 
   # Secret material is written only to a mode-600 temporary file and is never
@@ -989,9 +992,10 @@ PY
   umask 077
   gcloud secrets versions access "$COORDINATOR_OPERATOR_SECRET_VERSION" \
     --secret="$COORDINATOR_OPERATOR_SECRET" --project="$GCP_PROJECT" \
-    > "$OPERATOR_TMP/operator-key"
-  test -s "$OPERATOR_TMP/operator-key"
-  chmod 600 "$OPERATOR_TMP/operator-key"
+    > "$OPERATOR_TMP/operator-key" || return 1
+  test -s "$OPERATOR_TMP/operator-key" || return 1
+  chmod 600 "$OPERATOR_TMP/operator-key" || return 1
+  OPERATOR_CLIENT_READY=1
 }
 
 write_barrier_payload() {

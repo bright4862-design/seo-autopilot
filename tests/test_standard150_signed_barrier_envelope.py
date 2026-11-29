@@ -234,3 +234,94 @@ cutover_pause
         assert "STANDARD150_CUTOVER_PAUSED" not in proc.stdout
         assert proc.stdout.splitlines().count("compensation") == 1
         assert "Post-pause barrier verification failed" in proc.stderr
+
+
+@pytest.mark.parametrize("fault", [
+    "healthy", "describe_failure", "secret_failure", "empty_key", "malformed",
+    "wrong_identity", "wrong_audience", "preallocated", "mktemp_failure",
+    "chmod_failure",
+])
+def test_real_operator_preparation_cannot_cache_failed_initialization(tmp_path, fault):
+    """Exercise the real preparation helper under conditional errexit."""
+    metadata = {
+        "status": {"url": "https://fixture.invalid"},
+        "spec": {"template": {"spec": {"containers": [{"env": [
+            {"name": "ADMISSION_OPERATOR_SERVICE_ACCOUNT", "value": "fixture-sa"},
+            {"name": "ADMISSION_OPERATOR_AUDIENCE", "value": "fixture-audience"},
+            {"name": "ADMISSION_OPERATOR_SIGNING_KEY", "valueFrom": {
+                "secretKeyRef": {"name": "fixture-key", "key": "1"},
+            }},
+        ]}]}}},
+    }
+    (tmp_path / "metadata.json").write_text(json.dumps(metadata))
+    (tmp_path / "calls").touch()
+    source = OPERATOR.read_text(encoding="utf-8")
+    helper = source[source.index("prepare_operator_client() {"):
+                    source.index("write_barrier_payload() {")]
+    harness = "set -euo pipefail\n" + helper + r"""
+OPERATOR_TMP=""
+OPERATOR_CLIENT_READY=0
+FIXTURE="$1"
+FAULT="$2"
+ADMISSION_COORDINATOR_SERVICE=fixture
+GCP_REGION=fixture
+GCP_PROJECT=fixture
+GCP_OPERATOR_SERVICE_ACCOUNT=fixture-sa
+FIXLIST_OPERATOR_TOKEN_AUDIENCE=fixture-audience
+if [[ "$FAULT" == wrong_identity ]]; then GCP_OPERATOR_SERVICE_ACCOUNT=wrong; fi
+if [[ "$FAULT" == wrong_audience ]]; then FIXLIST_OPERATOR_TOKEN_AUDIENCE=wrong; fi
+if [[ "$FAULT" == preallocated ]]; then
+  OPERATOR_TMP="$FIXTURE/route-temp"; mkdir "$OPERATOR_TMP"
+fi
+# All files stay within pytest's temporary directory; even a broken helper
+# cannot write to the root filesystem when the mocked mktemp fails.
+mktemp() {
+  if [[ "$FAULT" == mktemp_failure ]]; then return 17; fi
+  command mktemp -d "$FIXTURE/client.XXXXXX"
+}
+chmod() {
+  if [[ "$FAULT" == chmod_failure && "$1" == 600 ]]; then return 19; fi
+  command chmod "$@"
+}
+gcloud() {
+  case "$1" in
+    run)
+      printf 'describe\n' >> "$FIXTURE/calls"
+      if [[ "$FAULT" == malformed ]]; then printf '{'; return 0; fi
+      cat "$FIXTURE/metadata.json"
+      if [[ "$FAULT" == describe_failure ]]; then return 17; fi ;;
+    secrets)
+      printf 'secret\n' >> "$FIXTURE/calls"
+      if [[ "$FAULT" == empty_key ]]; then return 0; fi
+      printf 'synthetic-only'
+      if [[ "$FAULT" == secret_failure ]]; then return 18; fi ;;
+    *) return 99 ;;
+  esac
+}
+# A broken mktemp must not let the old helper proceed to absolute paths.
+# The only valid path before invoking any preparation command is nonempty.
+for attempt in 1 2; do
+  if prepare_operator_client; then printf 'ready\n'; else printf 'refused\n'; fi
+done
+"""
+    # Avoid exercising an unpatched helper's empty-path redirection outside
+    # the fixture: the failed mktemp emits a fixture path as well as exit 17.
+    harness = harness.replace(
+        'then return 17; fi\n  command mktemp',
+        'then printf "%s\\n" "$FIXTURE"; return 17; fi\n  command mktemp',
+    )
+    proc = subprocess.run(["bash", "-c", harness, "fixture", str(tmp_path), fault],
+                          capture_output=True, text=True, timeout=10)
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    calls = (tmp_path / "calls").read_text().splitlines()
+    if fault == "healthy":
+        assert proc.stdout.splitlines() == ["ready", "ready"]
+        assert calls == ["describe", "secret"]
+    else:
+        assert proc.stdout.splitlines() == ["refused", "refused"]
+        if fault in {"preallocated", "mktemp_failure"}:
+            assert calls == []
+        elif fault in {"describe_failure", "malformed", "wrong_identity", "wrong_audience"}:
+            assert calls == ["describe"]
+        else:
+            assert calls == ["describe", "secret"]

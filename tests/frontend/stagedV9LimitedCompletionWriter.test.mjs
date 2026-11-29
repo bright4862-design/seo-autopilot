@@ -391,3 +391,81 @@ test("Standard 150 limited replay reopens through the independent customer handl
   assert.equal(tampered.body.error_code, "limited_result_invalid");
   assert.equal(fixture.writes, writes);
 });
+
+test("Standard 150 physical limited writer binds fresh runtime receipts to the same released and readable report", async () => {
+  const scope = { scan_mode: "standard_150", page_cap: 150 };
+  let releaseCalls = 0;
+  const fixture = writerFixture({
+    ...scope, website_url: "https://example.test/", normalized_domain: identity.normalized_domain,
+    admission_access_id: "fixture_access", admission_release_state: "pending",
+    admission_barrier_generation: 3, admission_claim_sequence: 4, idempotency_key: identity.request_id,
+  }, async url => {
+    assert.equal(url, "https://coordinator.example/release");
+    releaseCalls++;
+    return Response.json({ success: true, outcome: "released", scan_id: identity.scan_id,
+      request_id: identity.request_id, barrier_generation: 3, claim_sequence: 4 });
+  });
+  const input = await envelope(readyAt, { ...scope, pages_found: 150 }, {
+    recommendations: [{ fix_id: "fixture_fix", issue_title: "Fix a page title" }],
+  });
+  const { createAuthoritySeal, verifyAuthoritySeal } = modules["./workerEnvelope.js"];
+  const build = modules["./generatedBuildId.js"].FUNCTION_BUILD_ID;
+  const activation = "persistLimitedScanResultV9-staged-runtime-20261111-v4";
+  const release = modules["./generatedReleaseContract.js"].RELEASE_FINGERPRINT;
+  async function packet(nonce, overrides = {}) {
+    const runtime_request = {
+      protocol: "fixlist_worker_runtime_v1", function_name: "persistLimitedScanResultV9",
+      action: "invoke", nonce: nonce.repeat(32), issued_at: Math.floor(Date.now() / 1000),
+      expected_build_id: build, expected_runtime_activation_id: activation, payload: input,
+      ...overrides,
+    };
+    return { runtime_request, runtime_proof: await createAuthoritySeal(runtime_request, key) };
+  }
+  async function checkReceipt(response, request, status) {
+    assert.equal(response.status, status, JSON.stringify(response.body));
+    const { receipt, proof } = response.body._worker_runtime;
+    assert.equal(await verifyAuthoritySeal(receipt, key, proof), true);
+    assert.deepEqual(receipt, {
+      protocol: "fixlist_worker_runtime_v1", function_name: "persistLimitedScanResultV9",
+      action: "invoke", nonce: request.runtime_request.nonce, build_id: build,
+      runtime_activation_id: activation, release_fingerprint: release, http_status: status,
+    });
+  }
+
+  // The wrong physical identity must fail before reaching the writer or coordinator.
+  const wrongBuild = await packet("0", { expected_build_id: "f".repeat(64) });
+  const rejected = await fixture.post(wrongBuild);
+  await checkReceipt(rejected, wrongBuild, 503);
+  assert.equal(rejected.body.error_code, "worker_runtime_identity_mismatch");
+  assert.equal(fixture.writes, 0);
+  assert.equal(releaseCalls, 0);
+
+  // Simulate the transport discarding the original receipt after the real writer commits.
+  const first = await packet("1");
+  const discarded = await fixture.post(first);
+  await checkReceipt(discarded, first, 200);
+  assert.equal(fixture.run.admission_release_state, "released");
+  assert.equal(fixture.run.staged_writer_request_proof, input.proof);
+  const writes = fixture.writes;
+  const second = await packet("2");
+  assert.deepEqual(first.runtime_request.payload, second.runtime_request.payload);
+  const recovered = await fixture.post(second);
+  await checkReceipt(recovered, second, 200);
+  assert.notEqual(discarded.body._worker_runtime.receipt.nonce, recovered.body._worker_runtime.receipt.nonce);
+  assert.equal(recovered.body.replayed, true);
+  assert.equal(recovered.body.fixListId, discarded.body.fixListId);
+  assert.equal(recovered.body.scanRun.result_integrity_proof, discarded.body.scanRun.result_integrity_proof);
+  assert.equal(fixture.writes, writes);
+  assert.equal(releaseCalls, 1);
+
+  const customer = await fixture.reopen();
+  assert.equal(customer.status, 200, JSON.stringify(customer.body));
+  assert.equal(customer.body.result_integrity_verified, true);
+  assert.equal(customer.body.authority_verified, false);
+  assert.equal(customer.body.fix_list_id, recovered.body.fixListId);
+  assert.equal(customer.body.run.page_cap, 150);
+  assert.equal(customer.body.fixItems[0].issue_title, "Fix a page title");
+  assert.equal(JSON.stringify(customer.body).includes(input.proof), false);
+  assert.equal(JSON.stringify(customer.body).includes("staged_writer_request_proof"), false);
+  assert.equal(fixture.writes, writes);
+});

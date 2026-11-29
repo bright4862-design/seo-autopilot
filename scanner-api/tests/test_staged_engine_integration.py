@@ -493,7 +493,34 @@ async def test_staged_scan_commits_batches_under_signed_contact_grants(mock_netw
     assert envelope["scan"]["result_ready_at"] == result["result_ready_at"]
     if page_cap == 150:
         assert_python_envelope_crosses_v9_runtime(envelope, "persistDurableScanAuthorityV9")
-        assert_complete_writer_recovers_preview_commit(envelope, scan)
+        # The raw review/envelope above intentionally bypasses complete_authority.
+        # Capture the real finalizer's signed packet, including measured acceptance
+        # evidence; do not manufacture telemetry or weaken the writer's gate.
+        captured = []
+
+        async def read_reviewing(client, scan_id):
+            assert scan_id == scan["id"]
+            return {**scan, "status": "reviewing"}
+
+        async def capture_writer(client, function_name, packet, fresh):
+            assert function_name == "persistDurableScanAuthorityV8"
+            captured.append(packet)
+            return {"status_code": 500, "body": {"success": False}}
+
+        with monkeypatch.context() as capture:
+            capture.setattr(scan_job, "read_scan_run", read_reviewing)
+            capture.setattr(scan_job, "invoke_completion_writer", capture_writer)
+            with scan_job.worker_function_generation("V9"):
+                outcome = await scan_job.complete_authority(
+                    None, {**scan, "status": "reviewing"}, result,
+                    "integration-test-key", review=review,
+                )
+        assert outcome["failure_code"] == "persistence_unavailable", outcome
+        assert len(captured) == 1
+        measured = captured[0]
+        assert measured["scan"]["worker_peak_memory_bytes"] > 0
+        assert measured["review"]["classification_integrity"]["state"]
+        assert_complete_writer_recovers_preview_commit(measured, scan)
     (tmp_path / f"completion-{page_cap}.json").write_text(json.dumps(envelope))
     script = """
       import assert from 'node:assert/strict';

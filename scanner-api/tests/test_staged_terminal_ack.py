@@ -265,3 +265,66 @@ async def test_initial_writer_acknowledges_original_scan_and_claim(monkeypatch, 
         assert result["body"]["error_code"] == "staged_writer_unconfirmed"
     else:
         assert result is response
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("status", ["complete", "limited"])
+async def test_lost_initial_transport_ack_and_stale_runtime_receipt_require_fresh_replay(monkeypatch, status):
+    """A valid old receipt must not acknowledge a fresh physical invocation."""
+    saved = SavedJob()
+    await saved.prepare(monkeypatch, cap=150, status=status)
+    original_send = saved.send
+    original_response = None
+    archive_path = saved.prefix + completion.ARCHIVE_NAME
+    original_archive = (await saved.store.read(archive_path)).value
+
+    def interrupted_transport(request):
+        nonlocal original_response
+        fresh = original_send(request)
+        if len(saved.calls) == 1:
+            # The simulated writer has committed and released admission, but
+            # the HTTP response never reaches the actual Python worker client.
+            original_response = fresh.json()
+            assert completion.released(saved.scan)
+            raise httpx.ReadTimeout("fixture lost acknowledgement", request=request)
+        if len(saved.calls) == 2:
+            # A correctly signed but stale response to the original challenge
+            # must be rejected, even though the inner writer request is identical.
+            return httpx.Response(200, json=original_response)
+        return fresh
+
+    monkeypatch.setattr(saved, "send", interrupted_transport)
+
+    async def retain(writer, envelope):
+        assert writer == saved.writer and envelope == saved.envelope
+        return await completion.retain_packet(saved.store, saved.prefix, saved.binding, envelope, KEY)
+
+    token = completion.prepare_staged_completion.set(retain)
+    generation = scan_job._function_generation.set("V9")
+    try:
+        first = await scan_job.invoke_completion_writer(
+            None, saved.writer.replace("V9", "V8"), saved.envelope, dict(saved.scan)
+        )
+    finally:
+        scan_job._function_generation.reset(generation)
+        completion.prepare_staged_completion.reset(token)
+    assert first["status_code"] == 503
+    assert first["body"]["error_code"] == "worker_runtime_unverified"
+    assert completion.released(saved.scan)
+    assert (await saved.frontier_row())["stage"] == "finalize"
+
+    with pytest.raises(StageRetry):
+        await saved.deliver()
+    frontier = await saved.frontier_row()
+    assert frontier["stage"] == "finalize" and "finalize_receipt_ref" not in frontier
+
+    assert (await saved.deliver())["fix_list_id"] == "list-1"
+    frontier = await saved.frontier_row()
+    assert frontier["stage"] == "done"
+    receipt = (await saved.store.read(saved.prefix + frontier["finalize_receipt_ref"])).value
+    assert receipt["stage_committed"] is True
+    assert receipt["completion_request"]["status_code"] == 200
+    assert len(saved.calls) == len(set(saved.calls)) == 3
+    assert (await saved.store.read(archive_path)).value == original_archive
+    assert (await saved.deliver())["skipped"] == "already_terminal"
+    assert len(saved.calls) == 3

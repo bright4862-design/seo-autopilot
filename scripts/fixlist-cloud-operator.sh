@@ -1363,34 +1363,46 @@ scheduler_state() {
 }
 
 require_drain_plane_live() {
-  [[ "$(queue_state "$CLOUD_TASKS_QUEUE")" == "RUNNING" ]] \
+  local state
+  state="$(queue_state "$CLOUD_TASKS_QUEUE")" || return 1
+  [[ "$state" == "RUNNING" ]] \
     || { echo "Main queue must be RUNNING while barrier obligations drain." >&2; return 1; }
-  [[ "$(queue_state "$CLOUD_TASKS_DRAIN_QUEUE")" == "RUNNING" ]] \
+  state="$(queue_state "$CLOUD_TASKS_DRAIN_QUEUE")" || return 1
+  [[ "$state" == "RUNNING" ]] \
     || { echo "Drain queue must be RUNNING while barrier obligations drain." >&2; return 1; }
-  [[ "$(scheduler_state)" == "ENABLED" ]] \
+  state="$(scheduler_state)" || return 1
+  [[ "$state" == "ENABLED" ]] \
     || { echo "Reconciliation scheduler must be ENABLED while obligations drain." >&2; return 1; }
 }
 
 pause_queue_checked() {
-  gcloud tasks queues pause "$1" --location="$GCP_REGION" --project="$GCP_PROJECT" >/dev/null
-  [[ "$(queue_state "$1")" == "PAUSED" ]]
+  local state
+  gcloud tasks queues pause "$1" --location="$GCP_REGION" --project="$GCP_PROJECT" >/dev/null || return 1
+  state="$(queue_state "$1")" || return 1
+  [[ "$state" == "PAUSED" ]]
 }
 
 resume_queue_checked() {
-  gcloud tasks queues resume "$1" --location="$GCP_REGION" --project="$GCP_PROJECT" >/dev/null
-  [[ "$(queue_state "$1")" == "RUNNING" ]]
+  local state
+  gcloud tasks queues resume "$1" --location="$GCP_REGION" --project="$GCP_PROJECT" >/dev/null || return 1
+  state="$(queue_state "$1")" || return 1
+  [[ "$state" == "RUNNING" ]]
 }
 
 pause_scheduler_checked() {
+  local state
   gcloud scheduler jobs pause "$STANDARD150_RECONCILER_JOB" \
-    --location="$GCP_REGION" --project="$GCP_PROJECT" >/dev/null
-  [[ "$(scheduler_state)" == "PAUSED" ]]
+    --location="$GCP_REGION" --project="$GCP_PROJECT" >/dev/null || return 1
+  state="$(scheduler_state)" || return 1
+  [[ "$state" == "PAUSED" ]]
 }
 
 resume_scheduler_checked() {
+  local state
   gcloud scheduler jobs resume "$STANDARD150_RECONCILER_JOB" \
-    --location="$GCP_REGION" --project="$GCP_PROJECT" >/dev/null
-  [[ "$(scheduler_state)" == "ENABLED" ]]
+    --location="$GCP_REGION" --project="$GCP_PROJECT" >/dev/null || return 1
+  state="$(scheduler_state)" || return 1
+  [[ "$state" == "ENABLED" ]]
 }
 
 emergency_pause_all() {

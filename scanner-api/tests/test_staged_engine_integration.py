@@ -24,6 +24,75 @@ from tests import fixtures as fx
 EXPORTER = Path(__file__).resolve().parents[1] / "scripts" / "export_staged_500_fixture.py"
 
 
+
+def assert_python_envelope_crosses_v9_runtime(envelope, function_name):
+    """Use a real fixture-generated packet, not JS-signed synthetic evidence."""
+    root = Path(__file__).resolve().parents[2]
+    package = root / "base44" / "functions" / function_name
+    build_id = (package / "generatedBuildId.js").read_text().split('FUNCTION_BUILD_ID = "')[1].split('"')[0]
+    activation = (package / "entry.ts").read_text().split('BASE44_RUNTIME_ACTIVATION_ID = "')[1].split('"')[0]
+    key = "integration-test-key"
+    identity = {
+        "function_name": function_name, "build_id": build_id,
+        "runtime_activation_id": activation,
+        "release_fingerprint": json.loads((root / "data/beta-crawler-revision.json").read_text())["fingerprint"],
+    }
+
+    def packet(action, payload, nonce):
+        request = {
+            "protocol": "fixlist_worker_runtime_v1", "function_name": function_name,
+            "action": action, "nonce": nonce, "issued_at": int(time.time()),
+            "expected_build_id": build_id, "expected_runtime_activation_id": activation,
+            "payload": payload,
+        }
+        return {"runtime_request": request, "runtime_proof": scan_job.create_authority_seal(request, key)}
+
+    baseline = packet("identity", None, "1" * 32)
+    valid = packet("invoke", envelope, "2" * 32)
+    tampered = packet("invoke", envelope, "3" * 32)
+    tampered["runtime_proof"] = "0" * 64
+    script = """
+      import assert from 'node:assert/strict';
+      import {readFileSync} from 'node:fs';
+      const {identity, packets, key} = JSON.parse(readFileSync(0, 'utf8'));
+      const packagePath = './base44/functions/' + identity.function_name;
+      const {handleWorkerRuntime} = await import(packagePath + '/workerRuntime.js');
+      const {createAuthoritySeal, verifyAuthoritySeal} = await import(packagePath +
+        (identity.function_name === 'persistLimitedScanResultV9' ? '/workerEnvelope.js' : '/authoritySeal.js'));
+      let callbacks = 0;
+      const results = [];
+      for (const packet of packets) {
+        const response = await handleWorkerRuntime(packet, identity, key,
+          {verify: verifyAuthoritySeal, sign: createAuthoritySeal}, async body => {
+            callbacks++;
+            const {proof, ...document} = body;
+            assert.equal(await verifyAuthoritySeal(document, key, proof), true, 'Python inner HMAC mismatch');
+            return Response.json({success: true});
+          });
+        results.push({status: response.status, body: await response.json(), callbacks});
+      }
+      console.log(JSON.stringify(results));
+    """
+    checked = subprocess.run(
+        ["node", "--input-type=module", "-e", script],
+        input=json.dumps({"identity": identity, "packets": [baseline, tampered, valid], "key": key}),
+        text=True, capture_output=True, cwd=root, timeout=30,
+    )
+    assert checked.returncode == 0, checked.stderr
+    results = json.loads(checked.stdout)
+    assert [(row["status"], row["callbacks"]) for row in results] == [(200, 0), (403, 0), (200, 1)], [
+        (row["status"], row["callbacks"], row["body"].get("error_code")) for row in results
+    ]
+    for index, original in ((0, baseline), (2, valid)):
+        receipt = results[index]["body"]["_worker_runtime"]
+        assert receipt["proof"] == scan_job.create_authority_seal(receipt["receipt"], key)
+        assert receipt["receipt"] == {
+            **identity, "protocol": "fixlist_worker_runtime_v1",
+            "action": original["runtime_request"]["action"], "nonce": original["runtime_request"]["nonce"],
+            "http_status": 200,
+        }
+
+
 @pytest.mark.asyncio
 async def test_rate_limited_stage_finalizes_saved_evidence_without_more_requests(mock_network, monkeypatch):
     origin = "https://staged-throttle.example"
@@ -104,6 +173,7 @@ async def test_rate_limited_stage_finalizes_saved_evidence_without_more_requests
     assert canonicals[f"{origin}/late-canonical"]["canonical_target_evidence_source"] == "rate_limit"
     assert result["findings"]
     assert scan["status"] == "limited" and len(limited_writes) == 1
+    assert_python_envelope_crosses_v9_runtime(limited_writes[0], "persistLimitedScanResultV9")
 
 
 def test_exporter_writes_deterministic_static_site_and_refuses_replacement(tmp_path):
@@ -264,6 +334,8 @@ async def test_staged_scan_commits_batches_under_signed_contact_grants(mock_netw
         envelope = scan_job.build_completion_envelope(scan, result, review, "integration-test-key")
     assert len(json.dumps(envelope)) < len(json.dumps(original_envelope))
     assert envelope["scan"]["result_ready_at"] == result["result_ready_at"]
+    if page_cap == 150:
+        assert_python_envelope_crosses_v9_runtime(envelope, "persistDurableScanAuthorityV9")
     (tmp_path / f"completion-{page_cap}.json").write_text(json.dumps(envelope))
     script = """
       import assert from 'node:assert/strict';

@@ -1072,18 +1072,21 @@ PY
 
 call_barrier_operator() {
   local operation="$1" path="$2" body response timestamp signature token code error_code
-  prepare_operator_client
+  # Never allow a prior response to stand in for this request.
+  BARRIER_RESPONSE_FILE=""
+  prepare_operator_client || return 1
   # prepare_operator_client disables inherited xtrace before credential access;
   # keep it disabled through signature derivation, token minting, and cleanup.
   set +x
   body="$OPERATOR_TMP/${operation}-body.json"
   response="$OPERATOR_TMP/${operation}-response.json"
+  rm -f "$response" || return 1
   if [[ "$operation" == "acceptance_only" || "$operation" == "start_500_pilot" || "$operation" == "open_public_150" || "$operation" == "start_eligible_500" ]]; then
-    write_acceptance_payload "$body" "$operation"
+    write_acceptance_payload "$body" "$operation" || return 1
   else
-    write_barrier_payload "$operation" "$body"
+    write_barrier_payload "$operation" "$body" || return 1
   fi
-  timestamp="$(date +%s)"
+  timestamp="$(date +%s)" || return 1
   signature="$(python3 - "$OPERATOR_TMP/operator-key" "$body" "$timestamp" \
     "$ADMISSION_OPERATOR_DERIVATION_LABEL" <<'PY'
 import hashlib, hmac, sys
@@ -1094,7 +1097,7 @@ body = open(body_path, "rb").read()
 derived = hmac.new(root, label.encode("utf-8"), hashlib.sha256).digest()
 print(hmac.new(derived, timestamp.encode("ascii") + b"\n" + body, hashlib.sha256).hexdigest())
 PY
-)"
+)" || return 1
   token="${FIXLIST_OPERATOR_ID_TOKEN:-}"
   if [[ -z "$token" ]]; then
     echo "Refusing operator request: coordinator operator identity token is unavailable." >&2
@@ -1108,7 +1111,12 @@ PY
     --header "authorization: Bearer ${token}" \
     --header "x-fixlist-operator-timestamp: ${timestamp}" \
     --header "x-fixlist-operator-signature: ${signature}" \
-    --data-binary "@${body}")"
+    --data-binary "@${body}")" || {
+    token=""
+    signature=""
+    echo "Coordinator operator transport failed; refusing unverified response." >&2
+    return 1
+  }
   token=""
   signature=""
 
@@ -1312,8 +1320,8 @@ PY
 
 read_barrier_status() {
   BARRIER_EXPECTED_PRIOR_MODE="closed"
-  call_barrier_operator status "$ADMISSION_BARRIER_STATUS_PATH"
-  parse_barrier_response status
+  call_barrier_operator status "$ADMISSION_BARRIER_STATUS_PATH" || return 1
+  parse_barrier_response status || return 1
 }
 
 wait_for_barrier_drain() {
@@ -1321,7 +1329,7 @@ wait_for_barrier_drain() {
   deadline=$(( $(date +%s) + ADMISSION_DRAIN_TIMEOUT_SECONDS ))
   while true; do
     BARRIER_EXPECTED_GENERATION="$BARRIER_GENERATION"
-    read_barrier_status
+    read_barrier_status || return 1
     if [[ "$BARRIER_MODE" != "closed" ]]; then
       echo "Barrier left closed mode during drain; refusing cutover." >&2
       return 1
@@ -1423,8 +1431,8 @@ cutover_pause() {
 }
 
 require_closed_drained_barrier() {
-  require_barrier_inputs
-  read_barrier_status
+  require_barrier_inputs || return 1
+  read_barrier_status || return 1
   if [[ "$BARRIER_MODE" != "closed" || "$BARRIER_DRAIN_READY" != "true" \
     || "$BARRIER_CLAIMED_ACTIVE" != "0" || "$BARRIER_BOUND" != "0" \
     || "$BARRIER_LIVE_RECONCILIATIONS" != "0" ]]; then
@@ -1451,7 +1459,7 @@ cutover_resume() {
 }
 
 verify_zero_admission_obligations() {
-  require_closed_drained_barrier
+  require_closed_drained_barrier || return 1
   echo "ADMISSION_ZERO_OBLIGATIONS_VERIFIED generation=$BARRIER_GENERATION snapshot=$BARRIER_SNAPSHOT_ID expired_diagnostic=$BARRIER_CLAIMED_EXPIRED"
 }
 

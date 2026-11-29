@@ -227,6 +227,20 @@ def assert_complete_writer_recovers_preview_commit(envelope, scan):
       assert.equal(full.body.fixItems.length,items.length);
       assert.equal(preview.body.access,'preview');assert.ok(preview.body.fixItems.length<=2);
       assert.equal((await reopen(true,'foreign_owner')).status,404);
+      // A real full-authority HMAC is not a valid preview HMAC, despite
+      // having the same key and shape. Neither read path may mutate storage.
+      assert.notEqual(original.authority_proof,original.customer_preview_proof);
+      run.customer_preview_proof=original.authority_proof;
+      const wrongDomain=await reopen(false);
+      assert.equal(wrongDomain.status,409,JSON.stringify(wrongDomain.body));
+      assert.equal(wrongDomain.body.error_code,'result_preview_invalid');
+      const paidWhilePreviewInvalid=await reopen(true);
+      assert.equal(paidWhilePreviewInvalid.status,200);
+      assert.deepEqual(paidWhilePreviewInvalid.body,full.body);
+      run.customer_preview_proof=original.customer_preview_proof;
+      const restoredPreview=await reopen(false);
+      assert.equal(restoredPreview.status,200);
+      assert.deepEqual(restoredPreview.body,preview.body);
       assert.equal(writes,after);
       console.log(JSON.stringify([first,recovered,repeated].map(row=>({status:row.status,receipt:row.body._worker_runtime}))));
     """

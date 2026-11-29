@@ -14,16 +14,16 @@
       "package_digest": "f83f2e6d8a9d1e3b7248cad46db0747017bbc6f5708a44dc3ad88edea72aa76b"
     },
     "persistDurableScanAuthorityV9": {
-      "route_name": "persistDurableScanAuthorityV9Ba5504b9e09db46eb",
-      "build_id": "1dd2cd233e2dc4967831e4c868b91d0f945b7f9d5f3dd56c520c6c4cc8e043c8",
+      "route_name": "persistDurableScanAuthorityV9B5592a098a714e252",
+      "build_id": "5739b308f83290269af13fa9d2a3f31b22e63610ff472ff7624d3904f79b3eb2",
       "runtime_activation_id": "persistDurableScanAuthorityV9-staged-runtime-20261111-v5",
-      "package_digest": "34f5e55904b8e772a33b736f15aafc018411405a002160ae1da39a64af4f5111"
+      "package_digest": "3a6861799bcc1fda1caa42d73adb06310b4822d03b61c5906c248748db580868"
     },
     "persistLimitedScanResultV9": {
-      "route_name": "persistLimitedScanResultV9B0f5ed27f22a0bf23",
-      "build_id": "ac11345409a1cfadf8b378ac868cf937e4d6953c82d5ae52791e7648896436df",
+      "route_name": "persistLimitedScanResultV9B4758bd2b3d76f7fd",
+      "build_id": "15d6c6bc480ed573b3e067dbcb0381662280e4b4252ac5c377ab31c72203a8ed",
       "runtime_activation_id": "persistLimitedScanResultV9-staged-runtime-20261111-v4",
-      "package_digest": "007f348ae18b9d876da979be1e3f7494cf48d3681e0125ebf97e222fb8f6b9bf"
+      "package_digest": "359a89c54264da4bc5f8cfd3e1f0876ac09243ea6c539a3c6aa4cf2878fcd720"
     },
     "getCustomerScanResultV9": {
       "route_name": "getCustomerScanResultV9Bab4ed37ac27ba394",

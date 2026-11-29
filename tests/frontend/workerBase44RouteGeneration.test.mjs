@@ -61,6 +61,7 @@ test("the worker's Base44 routes are read out of its own source", () => {
   for (const route of head) {
     assert.match(route, /^[A-Za-z][A-Za-z0-9_]*$/);
   }
+  assert.ok(head.some((route) => route.startsWith("persistLimitedScanResult")), "the worker must include limited persistence");
   // Whatever generation the source is on, the worker's persistence calls are
   // part of it -- otherwise this check would be comparing nothing that matters.
   assert.ok(
@@ -94,4 +95,41 @@ test("an image whose source calls no Base44 route is never treated as a match", 
   const result = compare({ want: "", got: "" });
   assert.match(result, /FAIL: the release source declares no Base44 worker routes/);
   assert.match(result, /verdict=1/);
+});
+
+function routesFromSource(fixture) {
+  return execFileSync("bash", ["-c", `set -o pipefail
+REPO_ROOT="$PWD"
+git() { printf '%s' "$FIXTURE_SOURCE"; }
+${helper}
+base44_routes_called fixture`], {
+    encoding: "utf8",
+    env: { ...process.env, FIXTURE_SOURCE: fixture },
+  }).split("\n").filter(Boolean);
+}
+
+test("completion writer refactor preserves both logical route families", () => {
+  const control = 'invoke_function(client, worker_function_name("claimScanRunV8"))';
+  const complete = 'invoke_completion_writer(client, worker_function_name("persistDurableScanAuthorityV8"))';
+  const limited = 'invoke_completion_writer(\n    client, worker_function_name("persistLimitedScanResultV8"))';
+  const fixture = (...lines) => ["def worker_function_name(", control, ...lines].join("\n");
+  const expected = [
+    "claimScanRunV8", "claimScanRunV9",
+    "persistDurableScanAuthorityV8", "persistDurableScanAuthorityV9",
+    "persistLimitedScanResultV8", "persistLimitedScanResultV9",
+  ];
+  assert.deepEqual(routesFromSource(fixture(complete, limited)), expected);
+  assert.deepEqual(routesFromSource(fixture(
+    complete.replace("invoke_completion_writer", "invoke_function"),
+    limited.replace("invoke_completion_writer", "invoke_function"),
+  )), expected);
+  for (const [remaining, absent] of [
+    [limited, "persistDurableScanAuthority"],
+    [complete, "persistLimitedScanResult"],
+  ]) {
+    const actual = routesFromSource(fixture(remaining));
+    assert.deepEqual(actual, expected.filter((route) => !route.startsWith(absent)));
+    const result = compare({ want: expected.join("\n"), got: actual.join("\n") });
+    assert.match(result, /verdict=1/);
+  }
 });

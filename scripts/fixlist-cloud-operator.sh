@@ -61,6 +61,8 @@ ADMISSION_DRAIN_POLL_SECONDS="${ADMISSION_DRAIN_POLL_SECONDS:-5}"
 
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 OPERATOR_TMP=""
+# A temporary directory alone does not establish successful client preparation.
+OPERATOR_CLIENT_READY=0
 RUNTIME_PROBE_TMP=""
 
 if [[ -n "$LEGACY_ACCESS" && "$OPERATION" != acceptance-only ]]; then
@@ -323,7 +325,7 @@ base44_routes_called() {
     | python3 -c '
 import re, sys
 source = sys.stdin.read()
-routes = set(re.findall(r"invoke_function\(\s*client,\s*(?:worker_function_name\()?\"([A-Za-z0-9_]+)\"", source))
+routes = set(re.findall(r"(?:invoke_function|invoke_completion_writer)\(\s*client,\s*(?:worker_function_name\()?\"([A-Za-z0-9_]+)\"", source))
 if "def worker_function_name(" in source:
     routes.update(route[:-2] + "V9" for route in list(routes) if route.endswith("V8"))
 print("\n".join(sorted(routes)))
@@ -338,49 +340,47 @@ print("\n".join(sorted(routes)))
 # probes cannot answer this: Cloud Run IAM rejects them before routing. The
 # only external proof is the image's build provenance.
 verify_worker_routes() {
-  local revision image digest timeout release_sha verdict=0
-  local want_routes got_routes
+  local revision image timeout release_sha verdict=0
+  local want_routes got_routes revision_json builds_json
   revision="${TARGET_REVISION:-$(gcloud run services describe "$CLOUD_RUN_SERVICE" \
     --region="$GCP_REGION" --project="$GCP_PROJECT" \
     --format='value(status.latestReadyRevisionName)')}"
   [ -n "$revision" ] || { echo "No ready revision found." >&2; exit 2; }
 
-  image=$(gcloud run revisions describe "$revision" \
-    --region="$GCP_REGION" --project="$GCP_PROJECT" \
-    --format='value(spec.containers[0].image)')
+  # A deployment may be specified by a mutable tag, but the *exact revision*
+  # records the resolved immutable digest even for tag-form image references.
+  # Do not attribute a running digest to the first build sharing a tag/name.
+  OPERATOR_TMP="$(mktemp -d)"
+  chmod 700 "$OPERATOR_TMP"
+  revision_json="$OPERATOR_TMP/worker-revision.json"
+  builds_json="$OPERATOR_TMP/cloud-builds.json"
+  gcloud run revisions describe "$revision" \
+    --region="$GCP_REGION" --project="$GCP_PROJECT" --format=json > "$revision_json"
+  image="$(python3 - "$revision_json" <<'PY'
+import json, sys
+revision = json.load(open(sys.argv[1], encoding="utf-8"))
+print(str(((revision.get("spec") or {}).get("containers") or [{}])[0].get("image") or ""))
+PY
+)"
   echo "revision: $revision"
   echo "image:    $image"
 
-  digest="${image##*@}"
-  if [ "$digest" = "$image" ]; then
-    echo "WARNING: revision runs a mutable tag, not an immutable digest."
-    digest=""
-  fi
-
-  # Match the image back to the Cloud Build that produced it. gcloud's --filter
-  # cannot reliably index into results.images, so the builds are pulled as JSON
-  # and matched here: by digest when the revision is digest-pinned, otherwise by
-  # image name.
   echo
-  echo "=== Build provenance ==="
-  release_sha=$(gcloud builds list --project="$GCP_PROJECT" --region="$GCP_REGION" --limit=50 \
-    --format=json 2>/dev/null | python3 -c '
-import json,sys
-builds=json.load(sys.stdin)
-image=sys.argv[1]; digest=sys.argv[2]
-name=image.split("@")[0].split(":")[0]
-for b in builds:
-    imgs=(b.get("results") or {}).get("images") or []
-    names=[i.get("name","") for i in imgs]
-    digs=[i.get("digest","") for i in imgs]
-    hit=(digest and digest in digs) or (not digest and any(n.split("@")[0].split(":")[0]==name for n in names))
-    if hit:
-        sha=(b.get("substitutions") or {}).get("_RELEASE_SHA","")
-        print(sha)
-        sys.stderr.write("build %s  status=%s  created=%s  _RELEASE_SHA=%s\n" % (
-            b.get("id",""), b.get("status",""), b.get("createTime",""), sha or "(unset)"))
-        break
-' "$image" "$digest" || true)
+  echo "=== Build provenance (exact Ready revision + resolved digest) ==="
+  # This bounded recent-build view may not include the original build.
+  # Absence must be INDETERMINATE, never a fallback to image-name matching.
+  if ! gcloud builds list --project="$GCP_PROJECT" --region="$GCP_REGION" --limit=50 \
+    --format=json > "$builds_json"; then
+    echo "INDETERMINATE: unable to retrieve Cloud Build records." >&2
+    return 1
+  fi
+  if ! release_sha="$(python3 "$REPO_ROOT/scripts/verify_worker_build_provenance.py" \
+      --revision-json "$revision_json" --builds-json "$builds_json" \
+      --revision "$revision" --service "$CLOUD_RUN_SERVICE")"; then
+    echo "INDETERMINATE: cannot uniquely bind the exact Ready revision's image digest to a SUCCESS build." >&2
+    release_sha=""
+    verdict=1
+  fi
 
   # The runner has this repository checked out with full history, so whether a
   # SHA declares the durable routes is a fact we can decide here rather than
@@ -388,9 +388,9 @@ for b in builds:
   echo
   echo "=== Route verification ==="
   if [ -z "$release_sha" ]; then
-    echo "INDETERMINATE: no Cloud Build recorded for this image, or _RELEASE_SHA unset."
-    echo "The image predates provenance-tagged builds. Rebuild from"
-    echo "cloudbuild.durable-worker.yaml at a known SHA before promoting."
+    echo "INDETERMINATE: no uniquely authenticated successful build/source for this exact revision digest."
+    echo "The build may be absent from the recent-record window, malformed or ambiguous."
+    echo "Do not infer a source from its mutable tag. Verify immutable provenance before promotion."
     verdict=1
   elif ! git cat-file -e "${release_sha}^{commit}" 2>/dev/null; then
     echo "INDETERMINATE: _RELEASE_SHA $release_sha is not a commit in this repository."
@@ -477,19 +477,19 @@ for b in builds:
 # service audience. Anything unattributable remains INDETERMINATE.
 verify_worker_runtime_revision() {
   local revision="${1:-$TARGET_REVISION}" expected_sha="${2:-}"
-  local service_json recorded response probe_url token code compare_status=0
+  local recorded="${3:-$REPO_ROOT/data/beta-crawler-revision.json}"
+  local service_json response probe_url token code compare_status=0
 
   echo
   echo "=== Runtime revision fingerprint ==="
 
-  RUNTIME_PROBE_TMP="$(mktemp -d)"
-  chmod 700 "$RUNTIME_PROBE_TMP"
+  RUNTIME_PROBE_TMP="$(mktemp -d)" || return 1
+  chmod 700 "$RUNTIME_PROBE_TMP" || return 1
   service_json="$RUNTIME_PROBE_TMP/service.json"
   response="$RUNTIME_PROBE_TMP/revision.json"
-  recorded="$REPO_ROOT/data/beta-crawler-revision.json"
 
   gcloud run services describe "$CLOUD_RUN_SERVICE" \
-    --region="$GCP_REGION" --project="$GCP_PROJECT" --format=json > "$service_json"
+    --region="$GCP_REGION" --project="$GCP_PROJECT" --format=json > "$service_json" || return 1
 
   service_url="$(python3 - "$service_json" <<'PY'
 import json, sys
@@ -614,11 +614,11 @@ PY
       ;;
   esac
 
-  python3 - "$response" "$recorded" "$expected_sha" <<'PY' || compare_status=$?
+  python3 - "$response" "$recorded" "$expected_sha" "$revision" <<'PY' || compare_status=$?
 # runtime-revision-comparator
 import json, sys
 
-response_path, recorded_path, expected_sha = sys.argv[1:4]
+response_path, recorded_path, expected_sha, expected_revision = sys.argv[1:5]
 try:
     live = json.load(open(response_path, encoding="utf-8"))
 except Exception:
@@ -632,9 +632,12 @@ recorded = json.load(open(recorded_path, encoding="utf-8"))
 live_fingerprint = str(live.get("fingerprint") or "")
 recorded_fingerprint = str(recorded.get("fingerprint") or "")
 live_sha = str(live.get("source_sha") or "")
+live_worker_revision = str(live.get("worker_revision") or "")
 print("runtime fingerprint:  %s" % (live_fingerprint or "(absent)"))
 print("recorded fingerprint: %s" % (recorded_fingerprint or "(absent)"))
 print("runtime source_sha:   %s" % (live_sha or "(unset)"))
+print("runtime worker revision: %s" % (live_worker_revision or "(absent)"))
+print("expected worker revision: %s" % (expected_revision or "(absent)"))
 
 failed = False
 live_components = live.get("component_versions")
@@ -690,10 +693,67 @@ elif expected_sha and live_sha != expected_sha:
     print("FAIL: the container says it was built from %s, but the release being" % live_sha)
     print("promoted is %s." % expected_sha)
 
+# The revision name comes from Cloud Run's own K_REVISION environment in
+# the process answering /revision, not from the caller or the source-SHA stamp.
+# Comparing it with the control-plane-selected revision also catches an
+# A -> B -> A routing switch hidden between two identical service snapshots.
+if not expected_revision or live_worker_revision != expected_revision:
+    failed = True
+    print("FAIL: the responding worker revision is absent or differs from the Cloud Run revision selected for this probe.")
+
 raise SystemExit(1 if failed else 0)
 PY
 
   if [ "$compare_status" -ne 0 ]; then
+    return 1
+  fi
+
+  # A canonical service URL is a moving router. If traffic changes between
+  # the first Cloud Run describe and /revision, a matching response might have
+  # come from a *different* revision. Tags can be reassigned too. Re-read the
+  # control plane after the probe and require the selected destination to
+  # remain attributed to the same revision in both snapshots.
+  # This is a fail-closed stability observation, not a claim of atomic routing.
+  local after_service_json route_binding_status=0
+  after_service_json="$RUNTIME_PROBE_TMP/service-after.json"
+  gcloud run services describe "$CLOUD_RUN_SERVICE" \
+    --region="$GCP_REGION" --project="$GCP_PROJECT" --format=json > "$after_service_json" || return 1
+  python3 - "$service_json" "$after_service_json" "$revision" "$probe_url" "$FIXLIST_WORKER_TOKEN_AUDIENCE" <<'PY' || route_binding_status=$?
+# runtime-revision-route-stability
+import json, sys
+
+before_path, after_path, revision, probe_url, audience = sys.argv[1:6]
+
+def attributed(path):
+    try:
+        with open(path, encoding="utf-8") as handle:
+            data = json.load(handle)
+    except (OSError, ValueError):
+        return False
+    status = data.get("status") if isinstance(data, dict) else None
+    if not isinstance(status, dict) or status.get("url") != audience:
+        return False
+    traffic = status.get("traffic")
+    if not isinstance(traffic, list):
+        return False
+    for row in traffic:
+        if not isinstance(row, dict) or row.get("revisionName") != revision:
+            continue
+        # 100% service routing is valid only while that exact revision serves.
+        if probe_url == audience:
+            if row.get("percent") == 100:
+                return True
+        # A tagged URL addresses only the revision the tag currently names.
+        elif row.get("tag") and row.get("url") == probe_url:
+            return True
+    return False
+
+if not (attributed(before_path) and attributed(after_path)):
+    print("INDETERMINATE: Cloud Run routing for the probed revision changed or became unreadable during verification.")
+    raise SystemExit(1)
+print("PASS: route attribution remained stable across the authenticated probe.")
+PY
+  if [ "$route_binding_status" -ne 0 ]; then
     return 1
   fi
   echo "PASS: the running worker computes the release identity this commit records."
@@ -866,18 +926,19 @@ assert_serving() {
 prepare_operator_client() {
   local service_json metadata
   if [[ -n "$OPERATOR_TMP" ]]; then
+    [[ "$OPERATOR_CLIENT_READY" == 1 ]] || return 1
     return 0
   fi
 
-  OPERATOR_TMP="$(mktemp -d)"
-  chmod 700 "$OPERATOR_TMP"
+  OPERATOR_TMP="$(mktemp -d)" || return 1
+  chmod 700 "$OPERATOR_TMP" || return 1
   service_json="$OPERATOR_TMP/coordinator.json"
   metadata="$OPERATOR_TMP/operator-metadata"
 
   gcloud run services describe "$ADMISSION_COORDINATOR_SERVICE" \
-    --region="$GCP_REGION" --project="$GCP_PROJECT" --format=json > "$service_json"
+    --region="$GCP_REGION" --project="$GCP_PROJECT" --format=json > "$service_json" || return 1
 
-  python3 - "$service_json" "$metadata" <<'PY'
+  python3 - "$service_json" "$metadata" <<'PY' || return 1
 import json, sys
 
 source, output = sys.argv[1:]
@@ -900,10 +961,10 @@ with open(output, "w", encoding="utf-8") as handle:
     handle.write("\n".join([url, operator_sa, audience, secret_name, secret_version]) + "\n")
 PY
 
-  mapfile -t _operator_metadata < "$metadata"
+  mapfile -t _operator_metadata < "$metadata" || return 1
   if [[ ${#_operator_metadata[@]} -ne 5 ]]; then
     echo "Coordinator operator metadata is incomplete." >&2
-    exit 2
+    return 2
   fi
   COORDINATOR_OPERATOR_URL="${_operator_metadata[0]}"
   COORDINATOR_OPERATOR_SERVICE_ACCOUNT="${_operator_metadata[1]}"
@@ -913,7 +974,7 @@ PY
 
   if [[ "$COORDINATOR_OPERATOR_SERVICE_ACCOUNT" != "${GCP_OPERATOR_SERVICE_ACCOUNT:-}" ]]; then
     echo "Refusing operator request: authenticated workflow identity does not match coordinator policy." >&2
-    exit 2
+    return 2
   fi
   # The identity token is minted before the coordinator is read, so the audience
   # it was bound to is checked against the one the coordinator actually
@@ -921,7 +982,7 @@ PY
   # coordinator and is refused as a bare 401, naming nothing.
   if [[ "$COORDINATOR_OPERATOR_AUDIENCE" != "${FIXLIST_OPERATOR_TOKEN_AUDIENCE:-}" ]]; then
     echo "Refusing operator request: minted token audience does not match coordinator policy." >&2
-    exit 2
+    return 2
   fi
 
   # Secret material is written only to a mode-600 temporary file and is never
@@ -931,9 +992,10 @@ PY
   umask 077
   gcloud secrets versions access "$COORDINATOR_OPERATOR_SECRET_VERSION" \
     --secret="$COORDINATOR_OPERATOR_SECRET" --project="$GCP_PROJECT" \
-    > "$OPERATOR_TMP/operator-key"
-  test -s "$OPERATOR_TMP/operator-key"
-  chmod 600 "$OPERATOR_TMP/operator-key"
+    > "$OPERATOR_TMP/operator-key" || return 1
+  test -s "$OPERATOR_TMP/operator-key" || return 1
+  chmod 600 "$OPERATOR_TMP/operator-key" || return 1
+  OPERATOR_CLIENT_READY=1
 }
 
 write_barrier_payload() {
@@ -1014,18 +1076,21 @@ PY
 
 call_barrier_operator() {
   local operation="$1" path="$2" body response timestamp signature token code error_code
-  prepare_operator_client
+  # Never allow a prior response to stand in for this request.
+  BARRIER_RESPONSE_FILE=""
+  prepare_operator_client || return 1
   # prepare_operator_client disables inherited xtrace before credential access;
   # keep it disabled through signature derivation, token minting, and cleanup.
   set +x
   body="$OPERATOR_TMP/${operation}-body.json"
   response="$OPERATOR_TMP/${operation}-response.json"
+  rm -f "$response" || return 1
   if [[ "$operation" == "acceptance_only" || "$operation" == "start_500_pilot" || "$operation" == "open_public_150" || "$operation" == "start_eligible_500" ]]; then
-    write_acceptance_payload "$body" "$operation"
+    write_acceptance_payload "$body" "$operation" || return 1
   else
-    write_barrier_payload "$operation" "$body"
+    write_barrier_payload "$operation" "$body" || return 1
   fi
-  timestamp="$(date +%s)"
+  timestamp="$(date +%s)" || return 1
   signature="$(python3 - "$OPERATOR_TMP/operator-key" "$body" "$timestamp" \
     "$ADMISSION_OPERATOR_DERIVATION_LABEL" <<'PY'
 import hashlib, hmac, sys
@@ -1036,7 +1101,7 @@ body = open(body_path, "rb").read()
 derived = hmac.new(root, label.encode("utf-8"), hashlib.sha256).digest()
 print(hmac.new(derived, timestamp.encode("ascii") + b"\n" + body, hashlib.sha256).hexdigest())
 PY
-)"
+)" || return 1
   token="${FIXLIST_OPERATOR_ID_TOKEN:-}"
   if [[ -z "$token" ]]; then
     echo "Refusing operator request: coordinator operator identity token is unavailable." >&2
@@ -1050,7 +1115,12 @@ PY
     --header "authorization: Bearer ${token}" \
     --header "x-fixlist-operator-timestamp: ${timestamp}" \
     --header "x-fixlist-operator-signature: ${signature}" \
-    --data-binary "@${body}")"
+    --data-binary "@${body}")" || {
+    token=""
+    signature=""
+    echo "Coordinator operator transport failed; refusing unverified response." >&2
+    return 1
+  }
   token=""
   signature=""
 
@@ -1118,7 +1188,7 @@ bound = counts.get("bound")
 ready = snapshot.get("drain_ready") is True
 if mode not in {"open", "closed", "acceptance_only"}:
     raise SystemExit("Invalid barrier mode")
-if not isinstance(generation, int) or generation < 0:
+if type(generation) is not int or generation < 0:
     raise SystemExit("Invalid barrier generation")
 expected_version = {
     "start_500_pilot": "admission_published_500_pilot_snapshot_v1",
@@ -1135,6 +1205,13 @@ if not re.fullmatch(r"[0-9a-f]{64}", proof):
     raise SystemExit(f"Invalid {snapshot_kind} snapshot proof")
 if not hmac.compare_digest(proof, expected_proof):
     raise SystemExit(f"{snapshot_kind.capitalize()} snapshot signature mismatch")
+# Bind unsigned transport mode/generation to the authenticated snapshot.
+signed_barrier = snapshot.get("barrier")
+if (not isinstance(signed_barrier, dict)
+        or signed_barrier.get("mode") != mode
+        or type(signed_barrier.get("generation")) is not int
+        or signed_barrier["generation"] != generation):
+    raise SystemExit("Barrier envelope disagrees with signed drain snapshot")
 boundary = snapshot.get("boundary") or {}
 if expected == "acceptance_only" and launcher_build_id:
     if boundary.get("required_launcher_build_id") != launcher_build_id:
@@ -1247,8 +1324,8 @@ PY
 
 read_barrier_status() {
   BARRIER_EXPECTED_PRIOR_MODE="closed"
-  call_barrier_operator status "$ADMISSION_BARRIER_STATUS_PATH"
-  parse_barrier_response status
+  call_barrier_operator status "$ADMISSION_BARRIER_STATUS_PATH" || return 1
+  parse_barrier_response status || return 1
 }
 
 wait_for_barrier_drain() {
@@ -1256,7 +1333,7 @@ wait_for_barrier_drain() {
   deadline=$(( $(date +%s) + ADMISSION_DRAIN_TIMEOUT_SECONDS ))
   while true; do
     BARRIER_EXPECTED_GENERATION="$BARRIER_GENERATION"
-    read_barrier_status
+    read_barrier_status || return 1
     if [[ "$BARRIER_MODE" != "closed" ]]; then
       echo "Barrier left closed mode during drain; refusing cutover." >&2
       return 1
@@ -1286,34 +1363,46 @@ scheduler_state() {
 }
 
 require_drain_plane_live() {
-  [[ "$(queue_state "$CLOUD_TASKS_QUEUE")" == "RUNNING" ]] \
+  local state
+  state="$(queue_state "$CLOUD_TASKS_QUEUE")" || return 1
+  [[ "$state" == "RUNNING" ]] \
     || { echo "Main queue must be RUNNING while barrier obligations drain." >&2; return 1; }
-  [[ "$(queue_state "$CLOUD_TASKS_DRAIN_QUEUE")" == "RUNNING" ]] \
+  state="$(queue_state "$CLOUD_TASKS_DRAIN_QUEUE")" || return 1
+  [[ "$state" == "RUNNING" ]] \
     || { echo "Drain queue must be RUNNING while barrier obligations drain." >&2; return 1; }
-  [[ "$(scheduler_state)" == "ENABLED" ]] \
+  state="$(scheduler_state)" || return 1
+  [[ "$state" == "ENABLED" ]] \
     || { echo "Reconciliation scheduler must be ENABLED while obligations drain." >&2; return 1; }
 }
 
 pause_queue_checked() {
-  gcloud tasks queues pause "$1" --location="$GCP_REGION" --project="$GCP_PROJECT" >/dev/null
-  [[ "$(queue_state "$1")" == "PAUSED" ]]
+  local state
+  gcloud tasks queues pause "$1" --location="$GCP_REGION" --project="$GCP_PROJECT" >/dev/null || return 1
+  state="$(queue_state "$1")" || return 1
+  [[ "$state" == "PAUSED" ]]
 }
 
 resume_queue_checked() {
-  gcloud tasks queues resume "$1" --location="$GCP_REGION" --project="$GCP_PROJECT" >/dev/null
-  [[ "$(queue_state "$1")" == "RUNNING" ]]
+  local state
+  gcloud tasks queues resume "$1" --location="$GCP_REGION" --project="$GCP_PROJECT" >/dev/null || return 1
+  state="$(queue_state "$1")" || return 1
+  [[ "$state" == "RUNNING" ]]
 }
 
 pause_scheduler_checked() {
+  local state
   gcloud scheduler jobs pause "$STANDARD150_RECONCILER_JOB" \
-    --location="$GCP_REGION" --project="$GCP_PROJECT" >/dev/null
-  [[ "$(scheduler_state)" == "PAUSED" ]]
+    --location="$GCP_REGION" --project="$GCP_PROJECT" >/dev/null || return 1
+  state="$(scheduler_state)" || return 1
+  [[ "$state" == "PAUSED" ]]
 }
 
 resume_scheduler_checked() {
+  local state
   gcloud scheduler jobs resume "$STANDARD150_RECONCILER_JOB" \
-    --location="$GCP_REGION" --project="$GCP_PROJECT" >/dev/null
-  [[ "$(scheduler_state)" == "ENABLED" ]]
+    --location="$GCP_REGION" --project="$GCP_PROJECT" >/dev/null || return 1
+  state="$(scheduler_state)" || return 1
+  [[ "$state" == "ENABLED" ]]
 }
 
 emergency_pause_all() {
@@ -1358,8 +1447,8 @@ cutover_pause() {
 }
 
 require_closed_drained_barrier() {
-  require_barrier_inputs
-  read_barrier_status
+  require_barrier_inputs || return 1
+  read_barrier_status || return 1
   if [[ "$BARRIER_MODE" != "closed" || "$BARRIER_DRAIN_READY" != "true" \
     || "$BARRIER_CLAIMED_ACTIVE" != "0" || "$BARRIER_BOUND" != "0" \
     || "$BARRIER_LIVE_RECONCILIATIONS" != "0" ]]; then
@@ -1386,7 +1475,7 @@ cutover_resume() {
 }
 
 verify_zero_admission_obligations() {
-  require_closed_drained_barrier
+  require_closed_drained_barrier || return 1
   echo "ADMISSION_ZERO_OBLIGATIONS_VERIFIED generation=$BARRIER_GENERATION snapshot=$BARRIER_SNAPSHOT_ID expired_diagnostic=$BARRIER_CLAIMED_EXPIRED"
 }
 
@@ -1452,6 +1541,16 @@ require_pilot_launcher_build() {
     echo "Published pilot launcher build ID does not match the exact source." >&2
     return 1
   fi
+}
+
+verify_legacy_fallback_worker() {
+  local view="$1"
+  local recorded="$view/baseline/data/beta-crawler-revision.json"
+  [[ -s "$recorded" ]] || { echo "The retained V8 worker release record is missing." >&2; return 1; }
+  # The separate control roster uses the canonical worker. The named V9
+  # worker may be healthy while the canonical worker cannot save V8 reports.
+  TMPDIR="$view" TARGET_REVISION="" FIXLIST_WORKER_PROBE_URL="" FIXLIST_VERIFY_STAGED_BASE44_RUNTIME=0 \
+    verify_worker_runtime_revision "" "" "$recorded"
 }
 
 verify_approved_legacy_access() (
@@ -1520,6 +1619,7 @@ JS
   fi
   PUBLIC_URL=https://getfixlist.com/ BASE44_URL=https://getfixlist.base44.app/ EXPECTED_SOURCE_SHA="$SOURCE_SHA" \
     bash "$REPO_ROOT/scripts/verify-base44-site.sh" >&2 || return 1
+  verify_legacy_fallback_worker "$view" >&2 || return 1
   python3 - "$LEGACY_ACCESS" "$LEGACY_ACCESS_SHA256" "$SOURCE_SHA" "$view/access.out" <<'PY'
 import json, sys, time
 raw, digest, candidate, access_report = sys.argv[1:]
@@ -1576,6 +1676,9 @@ PY
   if [[ -n "$LEGACY_ACCESS" ]]; then
     LEGACY_ACCESS_PREFLIGHT="$(verify_approved_legacy_access)"
   fi
+  if [[ -n "$ACCEPTANCE_LAUNCHER_BUILD_ID" ]]; then
+    EXPECTED_SOURCE_SHA="$SOURCE_SHA" bash "$REPO_ROOT/scripts/verify-base44-site.sh" --published-pilot PUBLISHED_PILOT || return $?
+  fi
   call_barrier_operator acceptance_only "$ADMISSION_BARRIER_ACCEPTANCE_PATH"
   parse_barrier_response acceptance_only
   [[ "$BARRIER_MODE" == "acceptance_only" ]] \
@@ -1610,6 +1713,7 @@ operate_published_500_pilot() {
     [[ "$ACCEPTANCE_SOURCE_SHA" == "$SOURCE_SHA" ]] || return 1
     require_confirmation "START-PUBLISHED-500-PILOT:${SOURCE_SHA}:${BARRIER_EXPECTED_GENERATION}:${ACCEPTANCE_COHORT_ID}:${ACCEPTANCE_LAUNCHER_BUILD_ID}"
     require_drain_plane_live
+    EXPECTED_SOURCE_SHA="$SOURCE_SHA" bash "$REPO_ROOT/scripts/verify-base44-site.sh" --published-pilot PAID_PILOT || return $?
   else
     require_confirmation "HOLD-PUBLISHED-500-PILOT:${SOURCE_SHA}:${BARRIER_EXPECTED_GENERATION}:${ACCEPTANCE_COHORT_ID}"
   fi

@@ -127,6 +127,12 @@ else
   fixlist_require_exact_main "$REPO_ROOT" "$SOURCE_SHA" "$SOURCE_SHA"
 fi
 
+if [[ -n "$PUBLIC_PILOT_EXPIRES_AT" && "$OPERATION" == prepare-owner ]]; then
+  EXPECTED_SOURCE_SHA="$SOURCE_SHA" bash "$REPO_ROOT/scripts/verify-base44-site.sh" --published-pilot PUBLISHED_PILOT
+elif [[ "$OPERATION" == prepare-paid-500-pilot ]]; then
+  EXPECTED_SOURCE_SHA="$SOURCE_SHA" bash "$REPO_ROOT/scripts/verify-base44-site.sh" --published-pilot PAID_PILOT
+fi
+
 TMP="$(mktemp -d)"
 trap 'rm -rf "$TMP"' EXIT
 chmod 700 "$TMP"

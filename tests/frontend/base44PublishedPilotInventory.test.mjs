@@ -132,7 +132,8 @@ test("the publisher restores stripped routes before rejecting extra aliases and 
   writeFunction(provider, "readerV9B0000");
   fs.mkdirSync(path.join(root, "scripts/lib"), { recursive: true });
   fs.mkdirSync(path.join(root, "data"));
-  for (const file of ["scripts/deploy-base44-published-pilot.sh", "scripts/lib/base44-pilot-inventory.mjs"]) {
+  fs.mkdirSync(path.join(root, "base44"));
+  for (const file of ["scripts/deploy-base44-published-pilot.sh", "scripts/build-published-pilot-site.sh", "scripts/lib/base44-pilot-inventory.mjs", "package-lock.json", "base44/config.jsonc"]) {
     fs.copyFileSync(new URL("../../" + file, import.meta.url), path.join(root, file));
   }
   fs.writeFileSync(path.join(root, "data/base44-function-routes.json"),
@@ -140,7 +141,12 @@ test("the publisher restores stripped routes before rejecting extra aliases and 
   fs.writeFileSync(path.join(root, "data/beta-crawler-revision.json"), JSON.stringify({ status: "candidate" }));
   fs.writeFileSync(path.join(root, "scripts/lib/base44-public-routes.mjs"), 'console.log("v8 launcherV8");');
   fs.writeFileSync(path.join(root, "scripts/generate_release_contracts.mjs"), "");
-  fs.writeFileSync(path.join(root, "scripts/verify-base44-site.sh"), "exit 0\n");
+  fs.writeFileSync(path.join(root, "scripts/verify-base44-site.sh"), [
+    'if [[ "$#" != 0 ]]; then',
+    '  [[ "$1" == --published-pilot && "$2" == PUBLISHED_PILOT && "$EXPECTED_SOURCE_SHA $2" == "$(cat "$TEST_PROVIDER/uploaded")" ]] || exit 22',
+    '  echo site-verified >> "$TEST_CALLS"',
+    'fi',
+  ].join("\n"));
   fs.writeFileSync(path.join(root, "scripts/verify-base44-functions.sh"), [
     'test -f "$TEST_PROVIDER/base44/functions/launcherV8/entry.ts"',
     'printf "verified-v8\\n" >> "$TEST_CALLS"',
@@ -162,7 +168,16 @@ test("the publisher restores stripped routes before rejecting extra aliases and 
     'fixlist_assert_active_v9_intake_closed() { printf "intake-closed\\n" >> "$TEST_CALLS"; }',
     'fixlist_publish_v9_packages() { [[ "$1" == verify-pinned ]] && printf "verified-v9\\n" >> "$TEST_CALLS"; }',
   ].join("\n"));
-  fs.writeFileSync(path.join(provider, "npm"), "#!/usr/bin/env bash\nexit 0\n", { mode: 0o700 });
+  fs.writeFileSync(path.join(provider, "npm"), [
+    "#!/usr/bin/env bash", "set -eu",
+    '[[ "$PWD" != "$TEST_CHECKOUT" ]]',
+    'case "$1" in',
+    '  ci) [[ ! -e node_modules ]]; mkdir -p node_modules/@base44/sdk',
+    `    node -e 'console.log(JSON.stringify({version:require("./package-lock.json").packages["node_modules/@base44/sdk"].version}))' > node_modules/@base44/sdk/package.json ;;`,
+    '  run) [[ "$2" == build ]]; mkdir dist; echo "$VITE_FIXLIST_SOURCE_SHA $VITE_SCAN_FUNCTION_GENERATION" > dist/index.html ;;',
+    "  *) exit 2 ;;",
+    "esac",
+  ].join("\n"), { mode: 0o700 });
   fs.writeFileSync(path.join(provider, "base44-cli"), `#!${process.execPath}
 const fs = require("node:fs");
 const path = require("node:path");
@@ -171,6 +186,10 @@ const remote = ${JSON.stringify(remote)};
 const failOnce = path.join(process.env.TEST_PROVIDER, "failed-pull");
 const log = (...parts) => fs.appendFileSync(process.env.TEST_CALLS, parts.join(" ") + "\\n");
 if (group === "site" && command === "deploy") {
+  if (process.cwd() === process.env.TEST_CHECKOUT || names.join(" ") !== "--no-build --yes") process.exit(7);
+  if (fs.readdirSync(".").sort().join(",") !== "base44,dist" || fs.readdirSync("base44").join(",") !== "config.jsonc") process.exit(8);
+  fs.copyFileSync("dist/index.html", path.join(process.env.TEST_PROVIDER, "uploaded"));
+  if (process.env.TEST_HEALTHY_SITE === "yes") process.exit(0);
   fs.rmSync(path.join(remote, "launcherV8"), { recursive: true });
   fs.cpSync(path.join(remote, "readerV9B0000"), path.join(remote, "addedAlias"), { recursive: true });
   fs.writeFileSync(path.join(remote, "addedAlias/function.jsonc"), '{"name":"addedAlias","entry":"entry.ts"}');
@@ -187,16 +206,26 @@ if (group === "site" && command === "deploy") {
 `, { mode: 0o700 });
 
   const sha = commitFixture(root);
+  const staleSdk = path.join(root, "node_modules/@base44/sdk");
+  fs.mkdirSync(staleSdk, { recursive: true });
+  fs.writeFileSync(path.join(staleSdk, "package.json"), '{"version":"0.0.0-local"}');
   const env = {
     ...process.env, PATH: provider + ":" + process.env.PATH,
     BASE44_APP_ID: "6a498732ec779dfaaeab0e53", BASE44_API_KEY: "",
     BASE44_EXPECTED_OWNER: "londonparisbrussels@gmail.com", SOURCE_SHA: sha, PUBLIC_BASELINE_SHA: sha,
     BARRIER_EXPECTED_GENERATION: "10", PILOT_SNAPSHOT_DIR: snapshot, TEST_PROVIDER: provider,
-    TEST_CALLS: calls, TEST_MAIN_MOVED: "no",
+    TEST_CALLS: calls, TEST_MAIN_MOVED: "no", TEST_CHECKOUT: root,
   };
   const run = (operation, confirm, extra = {}) => spawnSync("bash",
     [path.join(root, "scripts/deploy-base44-published-pilot.sh"), operation],
     { cwd: root, encoding: "utf8", timeout: 15_000, env: { ...env, CONFIRM: confirm, ...extra } });
+  const healthy = run("publish", `PUBLISH-BASE44-PILOT:${sha}:${sha}`, {
+    TEST_HEALTHY_SITE: "yes", PILOT_SNAPSHOT_DIR: path.join(project(t), "snapshot"),
+  });
+  assert.equal(healthy.status, 0, healthy.stderr);
+  assert.match(healthy.stdout, /BASE44_PUBLISHED_PILOT_VERIFIED .* admission=closed/);
+  assert.match(fs.readFileSync(calls, "utf8"), /site-verified/);
+  assert.doesNotMatch(fs.readFileSync(calls, "utf8"), /functions deploy/);
   const initial = run("publish", `PUBLISH-BASE44-PILOT:${sha}:${sha}`);
   assert.equal(initial.status, 2, initial.stderr);
   assert.match(initial.stderr, /Function inventory read failed on attempt 1/);

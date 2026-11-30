@@ -75,9 +75,17 @@ function sandbox(t, routes) {
   });
   fs.writeFileSync(path.join(dir, "routes"), `${lines.join("\n")}\n`);
   fs.writeFileSync(path.join(dir, "requests.log"), "");
+  const scripts = path.join(dir, "scripts");
+  fs.mkdirSync(path.join(scripts, "lib"), { recursive: true });
+  const verifier = path.join(scripts, "verify-base44-site.sh");
+  fs.copyFileSync(VERIFIER, verifier);
+  fs.copyFileSync("scripts/lib/published-site-assets.py", path.join(scripts, "lib/published-site-assets.py"));
+  fs.writeFileSync(path.join(scripts, "build-published-pilot-site.sh"),
+    'set -eu\n[[ "$1" == "$EXPECTED_SOURCE_SHA" && "$2" == "$TEST_BUILD_MODE" ]]\nmkdir "$3"\ncp -R "$TEST_DIST" "$3/dist"\n');
   return {
-    run(env = {}) {
-      const result = spawnSync("bash", [VERIFIER], {
+    dir,
+    run(env = {}, args = []) {
+      const result = spawnSync("bash", [verifier, ...args], {
         encoding: "utf8",
         env: {
           PATH: `${bin}${path.delimiter}${process.env.PATH}`,
@@ -226,8 +234,55 @@ test("both release paths still rely on the verifier's canonical defaults", () =>
   const publish = fs.readFileSync("scripts/deploy-base44-beta-site.sh", "utf8");
   const operator = fs.readFileSync(".github/workflows/fixlist-cloud-operator.yml", "utf8");
   assert.match(publish, /EXPECTED_SOURCE_SHA="\$SOURCE_SHA" bash "\$REPO_ROOT\/scripts\/verify-base44-site\.sh"/);
-  assert.match(operator, /EXPECTED_SOURCE_SHA: \$\{\{ steps\.command\.outputs\.product_sha \}\}\n\s+shell: bash\n\s+run: bash \.\/scripts\/verify-base44-site\.sh/);
+  const preflightName = "      - name: Verify matching Base44 site and executing scanner/customer routes";
+  const nextStepName = "      - name: Resolve the worker's canonical service URL";
+  assert.equal(operator.split(preflightName).length, 2, "the promotion preflight must be unique");
+  const preflight = operator.split(preflightName)[1].split(nextStepName)[0];
+  assert.ok(preflight.includes('EXPECTED_SOURCE_SHA: ${{ steps.command.outputs.product_sha }}'));
+  assert.match(preflight, /shell: bash\s+run: \|\s+set -euo pipefail/);
+  const siteVerify = "bash ./scripts/verify-base44-site.sh";
+  const routesVerify = "bash ./scripts/verify-base44-functions.sh";
+  assert.ok(preflight.includes(siteVerify), "the canonical published sites must still be verified");
+  assert.ok(preflight.includes("BASE44_APP_ID=6a498732ec779dfaaeab0e53"));
+  assert.ok(preflight.includes("BASE44_FUNCTION_ORIGIN=https://base44.app"));
+  assert.ok(preflight.includes(routesVerify), "the executing V8 functions must also be verified");
+  assert.ok(preflight.indexOf(siteVerify) < preflight.indexOf(routesVerify), "verify sites before functions");
+  assert.doesNotMatch(preflight, /\|\|\s*true/, "preflight failures must not be masked");
+  assert.ok(operator.indexOf(preflightName) < operator.indexOf("      - name: Promote exact candidate with automatic rollback"));
   for (const source of [publish, operator]) {
     assert.doesNotMatch(source, /BASE44_URL|rich-rank-pilot-flow/, "a caller override would bring the stale-alias failure back");
   }
 });
+
+const pilotModes = ["PUBLISHED_PILOT", "PAID_PILOT"];
+for (const mode of pilotModes) {
+  test(`${mode} verifies lock-built entry bytes and mode on both hosts and launch forms`, t => {
+    const code = bundle(SHA) + marker("__FIXLIST_SCAN_FUNCTION_GENERATION__", JSON.stringify(mode));
+    const style = "/assets/index-reviewed.css";
+    const stylesheet = "body{color:red}";
+    const html = page.replace("</head>", `<link rel="stylesheet" href="${style}"></head>`);
+    function run({ aliasJs = code, scannerHtml = html, css = stylesheet, expectedJs = code, sourceMode = mode } = {}) {
+      const entries = [PUBLIC, BASE44].flatMap(origin => [
+        ["200", origin + "/", html], ["200", origin + "/onboarding", scannerHtml],
+        ["200", origin + ASSET, origin === BASE44 ? aliasJs : code], ["200", origin + style, css],
+      ]);
+      const box = sandbox(t, entries);
+      const dist = path.join(box.dir, "dist");
+      fs.mkdirSync(path.join(dist, "assets"), { recursive: true });
+      fs.writeFileSync(path.join(dist, "index.html"), html);
+      fs.writeFileSync(path.join(dist, ASSET), expectedJs);
+      fs.writeFileSync(path.join(dist, style), stylesheet);
+      return box.run({ TEST_DIST: dist, TEST_BUILD_MODE: sourceMode }, ["--published-pilot", sourceMode]);
+    }
+    const ok = run();
+    assert.equal(ok.status, 0, ok.stderr);
+    assert.equal(ok.requests.length, 12);
+    for (const bad of [
+      { aliasJs: code + "/*provider rebuild*/" }, { css: "body{color:blue}" },
+      { expectedJs: code + "/*different dependency*/" },
+      { scannerHtml: '<!--' + html + '-->' }, { sourceMode: pilotModes.find(other => other !== mode) },
+    ]) {
+      assert.notEqual(run(bad).status, 0);
+    }
+  });
+}

@@ -7,7 +7,7 @@ V9_WORKER_FUNCTION_IDENTITIES = {
         "runtime_activation_id": "durableScanWorkerControlV9-staged-runtime-20261111-v3"
     },
     "persistDurableScanAuthorityV9": {
-        "build_id": "c14341de739a6aa9ba4166b1c4a8c51a0782bb8ad4474639e79ed9f94a06a841",
+        "build_id": "edf3da80de83384513ed0be73657dbd3e29559d0e9d7a9f2b6b0f4846acee70a",
         "runtime_activation_id": "persistDurableScanAuthorityV9-staged-runtime-20261111-v5"
     },
     "persistLimitedScanResultV9": {
@@ -17,6 +17,6 @@ V9_WORKER_FUNCTION_IDENTITIES = {
 }
 V9_WORKER_FUNCTION_ROUTES = {
     "durableScanWorkerControlV9": "durableScanWorkerControlV9Be747332ed19e3790",
-    "persistDurableScanAuthorityV9": "persistDurableScanAuthorityV9B322a150c7eeb18b7",
+    "persistDurableScanAuthorityV9": "persistDurableScanAuthorityV9Bde7487722acda713",
     "persistLimitedScanResultV9": "persistLimitedScanResultV9B3fc5564c16a35e4a"
 }

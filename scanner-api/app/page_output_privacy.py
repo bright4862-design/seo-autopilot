@@ -119,6 +119,7 @@ _EXTERNAL_PAGE_ALLOWED_FIELDS = frozenset({
     "canonical_href_resolution_version",
     "canonical_status",
     "canonical_target_validation_version",
+    "canonical_first_hop_observation_id",
     "canonical_target_url",
     "canonical_target_state",
     "canonical_target_status_code",

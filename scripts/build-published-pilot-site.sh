@@ -12,9 +12,10 @@ if [[ -n "${VITE_BASE44_BUILD_COMMIT:-}" ]]; then
   exit 2
 fi
 unset VITE_BASE44_BUILD_COMMIT
-mkdir -m 700 "$destination"
-git -C "$root" archive "$source_sha" | tar -x -C "$destination"
-cd "$destination"
+source_directory="$(mktemp -d)"
+trap 'rm -rf "$source_directory"' EXIT
+git -C "$root" archive "$source_sha" | tar -x -C "$source_directory"
+cd "$source_directory"
 timeout --kill-after=5s 180 npm ci --include=dev --no-audit --no-fund
 node - <<'NODE'
 const fs = require("node:fs");
@@ -28,3 +29,9 @@ unset VITE_BASE44_APP_BASE_URL BASE44_LEGACY_SDK_IMPORTS
 VITE_SCAN_FUNCTION_GENERATION="$mode" VITE_BASE44_APP_ID=6a498732ec779dfaaeab0e53 \
   VITE_FIXLIST_SOURCE_SHA="$source_sha" timeout --kill-after=5s 120 npm run build
 test -s dist/index.html
+
+# The CLI scans its project directory. Give site upload only the built files
+# and the reviewed hosting config. Function publication uses its own checkout.
+mkdir -m 700 "$destination" "$destination/base44"
+cp base44/config.jsonc "$destination/base44/config.jsonc"
+mv dist "$destination/dist"

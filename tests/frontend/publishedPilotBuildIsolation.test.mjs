@@ -25,6 +25,10 @@ function project(t) {
 test("pilot build uses only tracked source and a newly installed, lock-matched SDK", t => {
   const { root, temp, write, copy, run } = project(t);
   copy("scripts/build-published-pilot-site.sh");
+  copy("base44/config.jsonc");
+  write("base44/functions/test/entry.ts", "export default () => 200");
+  write(".env.example", "FIXTURE=value");
+  write("package.json", '{"private":true}');
   write("package-lock.json", JSON.stringify({ packages: { "node_modules/@base44/sdk": { version: "0.8.63" } } }));
   const git = args => execFileSync("git", args, { cwd: root });
   git(["init", "-q"]); git(["add", "."]);
@@ -47,6 +51,12 @@ elif [ "$1 $2" = "run build" ]; then
   echo built >dist/index.html
 else exit 1; fi
 `, 0o755);
+  const unnamed = path.join(temp, "unnamed");
+  for (const args of [[sha, unnamed], [sha, "", unnamed], [sha, "PUBLIC", unnamed]]) {
+    const result = run("bash", ["scripts/build-published-pilot-site.sh", ...args]);
+    assert.notEqual(result.status, 0);
+    assert.equal(fs.existsSync(unnamed), false);
+  }
   const native = run("bash", ["scripts/build-published-pilot-site.sh", sha, "PUBLISHED_PILOT", path.join(temp, "native")], {
     VITE_BASE44_BUILD_COMMIT: "a".repeat(40),
   });
@@ -61,6 +71,12 @@ else exit 1; fi
     });
     assert.equal(result.status === 0, version === "0.8.63", result.stderr);
     assert.equal(fs.existsSync(path.join(destination, "dist/index.html")), version === "0.8.63");
+    if (version === "0.8.63") {
+      assert.deepEqual(fs.readdirSync(destination).sort(), ["base44", "dist"]);
+      assert.deepEqual(fs.readdirSync(path.join(destination, "base44")), ["config.jsonc"]);
+      assert.deepEqual(fs.readdirSync(path.join(destination, "dist")), ["index.html"]);
+      assert.deepEqual(fs.readFileSync(path.join(destination, "base44/config.jsonc")), fs.readFileSync("base44/config.jsonc"));
+    }
   }
 });
 

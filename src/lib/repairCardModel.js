@@ -140,10 +140,13 @@ export function buildRepairCard(item = {}) {
  * behavior unchanged. A non-enumerable origin marker survives local planning
  * without becoming customer-visible payload truth.
  */
-export function buildRepairCards(items = []) {
-  const source = Array.isArray(items) ? items.filter((item) => item && typeof item === "object") : [];
+export function buildRepairCards(items = [], scanRecord = null, requestedScanId = "") {
+  // Only the exact row population returned by the authenticated full-result
+  // reader can carry a group assertion through the presentation model.
+  const bound = legacy.bindCanonicalRedirectAssertions(items, scanRecord, requestedScanId);
+  const source = Array.isArray(bound) ? bound.filter((item) => item && typeof item === "object") : [];
   if (source.length > 0 && source.some((item) => hasStage3PresentationSignal(item))) {
     return source.map((item) => buildRepairCard(item));
   }
-  return legacy.buildRepairCards(items);
+  return legacy.buildRepairCards(bound);
 }

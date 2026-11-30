@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { buildRepairCard, customerRepairObservationRows } from "../../src/lib/repairCardModel.js";
+import { buildRepairCard, buildRepairCards, customerRepairObservationRows } from "../../src/lib/repairCardModel.js";
 import { applyCustomerVocabulary } from "../../src/lib/fixVocabulary.js";
 import { buildScanHandoff } from "../../src/lib/scanHandoff.js";
 
@@ -71,4 +71,75 @@ test("missing preferred addresses and existing addresses reported to redirect ne
   assert.match(redirect.whatToChange, /update the existing setting/);
   assert.match(redirect.whatToChange, /returns 200 at the intended address, keep the setting/);
   assert.doesNotMatch(redirect.whatToChange, /\badd\b/i);
+});
+
+test("canonical redirect confirmation requires the declared address and a matching first redirect for each listed page", () => {
+  const source = "https://example.com/location/";
+  const target = "https://example.com/Preferred/";
+  const destination = "https://example.com/new/";
+  const sample = { page_url: source, canonical_url: target, status: 200 };
+  const hop = { url: target, status: 301, location: destination };
+  const fetch = { requested_url: target, redirect_chain: [hop], final_url: destination, final_status: 200 };
+  function row(samples, fetches, fields = {}) {
+    return buildRepairCard({
+      rule: "canonical_target_redirect", evidence_class: "confirmed_problem", action_priority: "fix_first",
+      current_value: target + " — HTTP 301 — redirects to " + destination, affected_pages: [source],
+      raw_finding: { repair_observation_samples: samples, redirect_fetch_evidence_samples: fetches },
+      ...fields,
+    });
+  }
+  for (const candidate of [
+    row([], []),
+    row([sample], []),
+    row([], [fetch]),
+    row([sample], [{ ...fetch, requested_url: target.slice(0, -1), redirect_chain: [{ ...hop, url: target.slice(0, -1) }] }]),
+    row([sample], [{ ...fetch, requested_url: target.toLowerCase() }]),
+    row([sample], [{ ...fetch, redirect_chain: [{ ...hop, status: 200 }, hop] }]),
+    row([sample], [{ ...fetch, redirect_chain: [{ ...hop, status: 304 }] }]),
+    row([sample], [{ ...fetch, redirect_chain: [{ ...hop, location: "" }] }]),
+    row([sample], [{ ...fetch, redirect_chain: [] }, fetch]),
+    row([sample, { ...sample, canonical_url: target + "different" }], [fetch]),
+    row([sample], [fetch], { page_count: 7 }),
+    row([{ ...sample, page_url: "https://example.com/other/" }], [fetch]),
+    row([sample], [fetch], { affected_pages_complete: false }),
+  ]) {
+    assert.equal(candidate.evidenceClass, "needs_verification");
+    assert.equal(candidate.actionPriority, "review");
+  }
+  const verified = row([sample], [fetch]);
+  assert.equal(verified.evidenceClass, "confirmed_problem");
+  assert.equal(verified.actionPriority, "fix_first");
+});
+
+test("a verified full report can attest a complete canonical redirect group beyond the display sample", () => {
+  const addresses = Array.from({ length: 25 }, (_, index) => `https://example.com/locations/${index}/`);
+  const row = {
+    fix_id: "redirect", scan_run_id: "scan", fix_list_id: "list", project_id: "project",
+    rule: "canonical_target_redirect", rule_definition_version: "canonical_target_redirect_v1_exact_declared_first_hop_all_affected",
+    evidence_class: "confirmed_problem", evidence_status: "confirmed", verification_state: "verified",
+    action_priority: "fix_first", repair_snapshot_contract_complete: true, affected_pages: addresses.slice(0, 10), page_count: 25,
+  };
+  function report(rows, fields = {}) {
+    return { id: "scan", scan_id: "scan", fix_list_id: "list", project_id: "project", status: "complete",
+      authority_verified: true, customer_access: "full", release_gate_eligible: true, is_authoritative: true, recommendations: rows,
+      ...fields };
+  }
+  const full = report([row]);
+  const original = JSON.stringify(full);
+  assert.equal(buildRepairCards(full.recommendations, full, "scan")[0].evidenceClass, "confirmed_problem");
+  assert.equal(JSON.stringify(full), original);
+  assert.equal(buildRepairCards([row], full, "scan")[0].evidenceClass, "needs_verification");
+  assert.equal(buildRepairCards(full.recommendations, full, "another")[0].evidenceClass, "needs_verification");
+  assert.equal(buildRepairCard(row).evidenceClass, "needs_verification");
+  for (const fields of [{ customer_access: "preview" }, { authority_verified: false }, { is_authoritative: false },
+    { release_gate_eligible: false }, { score_is_provisional: true }, { evidence_quality_blocking: true }, { project_id: "other" }]) {
+    const restricted = report([row], fields);
+    assert.equal(buildRepairCards(restricted.recommendations, restricted, "scan")[0].evidenceClass, "needs_verification");
+  }
+  for (const fields of [{ rule_definition_version: "" }, { rule_definition_version: "unknown" }, { scan_run_id: "other" },
+    { fix_list_id: "other" }, { project_id: "other" }, { verification_state: "unverified" }, { evidence_status: "pending" },
+    { repair_snapshot_contract_complete: false }, { affected_page_count_is_lower_bound: true }]) {
+    const conflicting = report([{ ...row, ...fields }]);
+    assert.equal(buildRepairCards(conflicting.recommendations, conflicting, "scan")[0].evidenceClass, "needs_verification");
+  }
 });

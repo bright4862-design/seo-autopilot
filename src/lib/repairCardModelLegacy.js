@@ -347,6 +347,59 @@ function redirectEvidenceFor(item = {}) {
   }).slice(0, 10);
 }
 
+// The symbol remains local to this module. It cannot come from a JSON row.
+// A worker earns this rule version by verifying the entire source population
+// before the reader bounds the list of customer-visible examples.
+const ALL_DECLARED_REDIRECTS = Symbol("all declared canonical redirects verified");
+
+export function isFullAuthoritativeScan(scanRecord, requestedScanId) {
+  return Boolean(
+    typeof requestedScanId === "string"
+    && requestedScanId.trim() === requestedScanId
+    && requestedScanId
+    && scanRecord?.id === requestedScanId
+    && scanRecord?.scan_id === requestedScanId
+    && scanRecord?.customer_access === "full"
+    && scanRecord?.authority_verified === true
+    && scanRecord?.status === "complete"
+    && scanRecord?.release_gate_eligible === true
+    && scanRecord?.is_authoritative === true
+    && scanRecord?.score_is_provisional !== true
+    && scanRecord?.evidence_quality_blocking !== true
+  );
+}
+
+export function bindCanonicalRedirectAssertions(items, scan, requestedScanId) {
+  if (!Array.isArray(items) || items !== scan?.recommendations || !isFullAuthoritativeScan(scan, requestedScanId)) return items;
+  return items.map(item => {
+    const verified = item?.rule === "canonical_target_redirect"
+      && item.rule_definition_version === "canonical_target_redirect_v1_exact_declared_first_hop_all_affected"
+      && item.evidence_class === "confirmed_problem" && item.evidence_status === "confirmed"
+      && item.verification_state === "verified" && item.repair_snapshot_contract_complete === true
+      && Boolean(scan.fix_list_id && scan.project_id)
+      && item.scan_run_id === scan.scan_id && item.fix_list_id === scan.fix_list_id && item.project_id === scan.project_id;
+    return verified ? { ...item, [ALL_DECLARED_REDIRECTS]: true } : item;
+  });
+}
+
+// A page that declares a canonical and the address named by that canonical
+// are distinct observations. Historical findings can contain an HTTP status
+// for a normalized variant, even when the declared address returned 200.
+function matchesDeclaredRedirects(affected, count, observations, fetches) {
+  if (!affected.length || new Set(affected).size !== count) return false;
+  return affected.every(page => {
+    const samples = observations.filter(sample => sample.page_url === page);
+    const declared = samples[0]?.canonical_url;
+    if (!/^https?:\/\//i.test(declared || "") || /\[redacted\]/i.test(declared)
+        || samples.some(sample => sample.canonical_url !== declared)) return false;
+    const matches = fetches.filter(fetch => fetch.requested_url === declared);
+    return matches.length > 0 && matches.every(fetch => {
+      const first = fetch.redirect_chain?.[0];
+      return first?.url === declared && [301, 302, 303, 307, 308].includes(first.status) && clean(first.location);
+    });
+  });
+}
+
 export function mergeCustomerActions(items = []) {
   const order = [];
   const groups = new Map();
@@ -400,6 +453,7 @@ export function mergeCustomerActions(items = []) {
     const spansFamilies = namedFamilies.length > 1;
     return {
       ...lead,
+      [ALL_DECLARED_REDIRECTS]: members.every(member => member[ALL_DECLARED_REDIRECTS] === true),
       ...(spansFamilies ? { templateFamily: "", page_template_family: "" } : {}),
       affectedPages: affected,
       affected_pages: affected,
@@ -419,6 +473,12 @@ export function buildRepairCard(item = {}) {
   const suggestion = repairSuggestion(item);
   const affected = affectedOf(item);
   const repairObservations = repairObservationEvidenceFor(item);
+  const redirectEvidence = redirectEvidenceFor(item);
+  const rule = lower(item?.rule || item?.original?.rule);
+  const canonicalNeedsVerification = rule === "canonical_target_redirect" && (
+    countIsLowerBound(item) || item.affected_pages_complete === false || item.original?.affected_pages_complete === false
+    || (item[ALL_DECLARED_REDIRECTS] !== true && !matchesDeclaredRedirects(affected, countOf(item), repairObservations.samples, redirectEvidence))
+  );
   const priority = lower(item?.priority || item?.original?.priority) || "medium";
   const actionPriority = lower(item?.actionPriority || item?.action_priority || item?.original?.action_priority);
   const sharedRepairConfirmed = item?.sharedRepairConfirmed === true
@@ -426,15 +486,15 @@ export function buildRepairCard(item = {}) {
     || item?.original?.shared_repair_confirmed === true;
 
   return {
-    rule: lower(item?.rule || item?.original?.rule),
+    rule,
     priority,
-    actionPriority,
+    actionPriority: canonicalNeedsVerification ? "review" : actionPriority,
     status: lower(item?.status || item?.user_status || item?.original?.status || item?.original?.user_status),
     customerCategory: clean(copy.customerCategory)
       || clean(item?.customerCategory || item?.customer_category || item?.original?.customer_category)
       || "Website improvement",
     technicalLabel: clean(copy.technicalLabel),
-    evidenceClass: lower(item?.evidenceClass || item?.evidence_class || item?.original?.evidence_class),
+    evidenceClass: canonicalNeedsVerification ? "needs_verification" : lower(item?.evidenceClass || item?.evidence_class || item?.original?.evidence_class),
     pageScope: lower(item?.pageScope || item?.page_scope || item?.original?.page_scope),
     sharedRepairConfirmed,
     title: clean(copy.title) || clean(item.title) || clean(item.issue_title) || "Review this recommendation",
@@ -452,7 +512,7 @@ export function buildRepairCard(item = {}) {
       representativePages: affected.slice(0, 3),
       mergedFromFixIds: Array.isArray(item.mergedFromFixIds) ? item.mergedFromFixIds : [],
       evidenceGroups: Array.isArray(item.evidenceGroups) ? item.evidenceGroups : [],
-      redirectEvidence: redirectEvidenceFor(item),
+      redirectEvidence,
       repairObservationCount: repairObservations.count,
       repairObservationSamples: repairObservations.samples,
     },
@@ -511,6 +571,8 @@ export function customerRedirectEvidenceRows(card = {}, siteOrigin = "") {
     const needsVerification = classification === "redirect_destination_unverified" || Boolean(clean(value?.fetch_error));
     return {
       requested: evidenceLink(value?.requested_url, siteOrigin, evidenceIdentityOptions(card)),
+      ...(card.rule === "canonical_target_redirect" && value.redirect_chain?.[0] && value.redirect_chain[0].url === value.requested_url
+        ? { firstStatus: observedStatusLabel(value.redirect_chain[0].status) } : {}),
       destination: evidenceLink(value?.final_url, siteOrigin, evidenceIdentityOptions(card)),
       statusLabel: observedStatusLabel(value?.final_status),
       classificationLabel: REDIRECT_CLASSIFICATION_LABELS[classification] || "Observed redirect",

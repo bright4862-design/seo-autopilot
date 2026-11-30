@@ -24,6 +24,7 @@ import { applyCustomerVocabulary, customerPriorityLabel, customerScopeRelationsh
 import { repairSuggestion } from "@/lib/repairSuggestions";
 import {
   buildRepairCards,
+  isFullAuthoritativeScan,
   withRepeatedTitleScopeHints,
   customerEvidenceGroupHeading,
   customerEvidenceGroupRows,
@@ -424,8 +425,8 @@ export default function FixList() {
   });
   const repairPresentation = repairWorkSurface.presentation;
   const rawCustomerRepairCards = useMemo(
-    () => repairPresentation.canonical === true ? buildRepairCards(active) : [],
-    [active, repairPresentation.canonical],
+    () => repairPresentation.canonical === true ? buildRepairCards(active, scanRecord, requestedScanId) : [],
+    [active, repairPresentation.canonical, scanRecord, requestedScanId],
   );
   const customerRepairPlan = useMemo(
     () => buildCustomerPageRepairPlan(rawCustomerRepairCards, storedNextBestStep),
@@ -925,6 +926,7 @@ export function CustomerResultsSummary({
 function customerEvidenceClassLabel(value = "") {
   const normalized = String(value || "").trim().toLowerCase();
   if (normalized === "confirmed_problem") return "Confirmed problem";
+  if (normalized === "needs_verification") return "Needs verification";
   if (normalized === "improvement" || normalized === "recommendation") return "Suggestion";
   return "";
 }
@@ -1195,23 +1197,6 @@ export function buildCustomerPageRepairPlan(cards, fallbackNextBestStep = "") {
   return { ...plan, cards: withRepeatedTitleScopeHints(plan.cards) };
 }
 
-function isFullAuthoritativeScan(scanRecord, requestedScanId) {
-  return Boolean(
-    typeof requestedScanId === "string"
-    && requestedScanId.trim() === requestedScanId
-    && requestedScanId
-    && scanRecord?.id === requestedScanId
-    && scanRecord?.scan_id === requestedScanId
-    && scanRecord?.customer_access === "full"
-    && scanRecord?.authority_verified === true
-    && scanRecord?.status === "complete"
-    && scanRecord?.release_gate_eligible === true
-    && scanRecord?.is_authoritative === true
-    && scanRecord?.score_is_provisional !== true
-    && scanRecord?.evidence_quality_blocking !== true
-  );
-}
-
 /** Comparison has its own authenticated read; current-result authority is not comparison proof. */
 export function CustomerScanComparison({ scanRecord, requestedScanId }) {
   const [comparison, setComparison] = useState(null);
@@ -1290,14 +1275,15 @@ function CustomerRepairList({ cards = [], websiteUrl = "", explanationForCard, t
   const list = Array.isArray(cards) ? cards.filter(Boolean) : [];
   if (list.length === 0) return null;
   const shortlist = serverSelectedPriorityCards(list, topFixIds);
-  if (shortlist) {
+  const promoted = shortlist?.first.filter(card => card.evidenceClass !== "needs_verification");
+  if (promoted?.length) {
     return (
       <section className="mt-8" aria-labelledby="priority-fixes-heading">
         <h2 id="priority-fixes-heading" className="text-[19px] font-semibold tracking-tight">
-          {shortlist.first.length === 1 ? "Start with this fix" : `Start with these ${shortlist.first.length} fixes`}
+          {promoted.length === 1 ? "Start with this fix" : `Start with these ${promoted.length} fixes`}
         </h2>
         <div className="mt-4 space-y-4">
-          {shortlist.first.map(card => <PriorityRepairCard key={card.fixId || card.evidence.mergedFromFixIds.join("|")} card={card} websiteUrl={websiteUrl} />)}
+          {promoted.map(card => <PriorityRepairCard key={card.fixId || card.evidence.mergedFromFixIds.join("|")} card={card} websiteUrl={websiteUrl} />)}
         </div>
         <details className="mt-6 rounded-xl border border-hairline-soft bg-white px-5 py-4">
           <summary className="cursor-pointer text-[14px] font-medium">See all {list.length} fixes</summary>
@@ -1309,9 +1295,10 @@ function CustomerRepairList({ cards = [], websiteUrl = "", explanationForCard, t
 
   // These are reading groups only. Preserve the authenticated canonical array
   // instead of regrouping or sorting repairs by their presentation labels.
+  const firstNeedsVerification = list[0].evidenceClass === "needs_verification";
   const sections = [
-    { key: "start", label: "Start here", cards: list.slice(0, 1) },
-    { key: "then", label: "Then", cards: list.slice(1) },
+    { key: "start", label: firstNeedsVerification ? "Verify before making changes" : "Start here", cards: list.slice(0, 1) },
+    { key: "then", label: firstNeedsVerification ? "Other findings" : "Then", cards: list.slice(1) },
   ].filter((section) => section.cards.length > 0);
   const evidenceLabels = unique(list.map((card) => customerEvidenceClassLabel(card.evidenceClass)).filter(Boolean));
 
@@ -1398,6 +1385,7 @@ function CustomerRepairCard({ card = {}, websiteUrl = "", explanation, initially
   const pages = Array.isArray(card?.evidence?.affectedPages) ? card.evidence.affectedPages.filter(Boolean) : [];
   const reportedCount = Math.max(Number(card?.evidence?.pageCount || 0), pages.length);
   const evidenceLabel = customerEvidenceClassLabel(card.evidenceClass);
+  const needsVerification = card.evidenceClass === "needs_verification";
   const evidenceGroups = customerEvidenceGroupRows(card, websiteUrl);
   const redirectRows = customerRedirectEvidenceRows(card, websiteUrl);
   const observationRows = customerRepairObservationRows(card, websiteUrl);
@@ -1456,9 +1444,14 @@ function CustomerRepairCard({ card = {}, websiteUrl = "", explanation, initially
 
       <details className="mt-4 max-w-[60ch]">
         <summary className="cursor-pointer text-[12.5px] font-medium text-ink-muted underline decoration-hairline underline-offset-4">
-          View affected URLs &amp; evidence
+          {needsVerification ? "View pages to check and evidence" : <>View affected URLs &amp; evidence</>}
         </summary>
         <div className="mt-3 rounded-lg border border-hairline-soft bg-white/40 px-3 py-3">
+          {needsVerification && card.rule === "canonical_target_redirect" ? (
+            <p className="mb-2 text-[13px] leading-relaxed text-ink-muted">
+              The saved evidence does not match a redirect response to the exact preferred address on every listed page. Check each address before editing it.
+            </p>
+          ) : null}
           {card.technicalLabel ? (
             <p className="text-[12px] leading-relaxed text-ink-faint">
               Check: <span className="text-ink-muted">{card.technicalLabel}</span>
@@ -1466,7 +1459,7 @@ function CustomerRepairCard({ card = {}, websiteUrl = "", explanation, initially
           ) : null}
           {reportedCount > 0 ? (
             <p className={`${card.technicalLabel ? "mt-1.5 " : ""}text-[12px] leading-relaxed text-ink-faint`}>
-              {card.evidence?.pageCountIsLowerBound ? "At least " : ""}{reportedCount} affected {reportedCount === 1 ? "page" : "pages"}.
+              {card.evidence?.pageCountIsLowerBound ? "At least " : ""}{reportedCount} {needsVerification ? (reportedCount === 1 ? "page to check" : "pages to check") : (reportedCount === 1 ? "affected page" : "affected pages")}.
               {pages.length < reportedCount
                 ? ` This saved result contains ${pages.length} of those URLs in its evidence list.`
                 : ""}
@@ -1481,7 +1474,7 @@ function CustomerRepairCard({ card = {}, websiteUrl = "", explanation, initially
               <ul className="mt-2 space-y-2 text-[12px] text-ink-muted">
                 {redirectRows.map((row, index) => (
                   <li key={`${row.requested.href || row.requested.label}-${index}`} className="rounded-md border border-hairline-soft px-2.5 py-2">
-                    <p className="break-all"><span className="text-ink-faint">Requested:</span> {row.requested.href || row.requested.label}</p>
+                    <p className="break-all"><span className="text-ink-faint">Requested:</span> {row.requested.href || row.requested.label}{row.firstStatus ? ` · first response ${row.firstStatus}` : ""}</p>
                     <p className="mt-1 break-all"><span className="text-ink-faint">Observed destination:</span> {row.destination.href || row.destination.label} · {row.statusLabel}</p>
                     <p className="mt-1"><span className="text-ink-faint">Classification:</span> {row.classificationLabel} · {row.verificationLabel}</p>
                   </li>
@@ -1554,7 +1547,7 @@ function CustomerRepairCard({ card = {}, websiteUrl = "", explanation, initially
           ) : null}
           {pages.length > 0 ? (
             <div className="mt-3">
-              <p className="text-[11px] font-semibold uppercase tracking-[0.08em] text-ink-faint">All affected URLs</p>
+              <p className="text-[11px] font-semibold uppercase tracking-[0.08em] text-ink-faint">{needsVerification ? "Pages to check" : "All affected URLs"}</p>
               {/*
                 This is the list a customer actually works from, and it rendered
                 every URL as plain text -- only the one representative page per

@@ -3,6 +3,7 @@ import { createRequire } from "node:module";
 import { resolve } from "node:path";
 import test from "node:test";
 import React from "react";
+import { buildRepairCard } from "../../src/lib/repairCardModel.js";
 import { renderToStaticMarkup } from "react-dom/server";
 import { build } from "esbuild";
 
@@ -418,4 +419,37 @@ test("saved dashboard shows actual folder checks alongside selections and preser
   assert.match(html, /additional URLs grouped under existing route patterns/);
   const legacy = renderSavedPage({ ...scan, sampling_evidence: { ...evidence, path_prefixes_checked: undefined } });
   assert.doesNotMatch(legacy, /Coverage by URL folder/);
+});
+
+test("a historical canonical claim stays visible for verification and cannot become a featured fix", () => {
+  const sample = { page_url: "https://example.com/place/", canonical_url: "https://example.com/Preferred/" };
+  const hop = { url: sample.canonical_url, status: 301, location: "https://example.com/new/" };
+  const finding = {
+    fix_id: "alpha", rule: "canonical_target_redirect", page_count: 1, affected_pages: [sample.page_url],
+    evidence_class: "confirmed_problem", action_priority: "fix_first",
+    current_value: "https://example.com/Preferred — HTTP 301 — redirects to https://example.com/place/",
+  };
+  const input = canonicalProps();
+  input.scanRecord.recommendations = [finding];
+  input.scanRecord.total_fixes = 1;
+  input.customerRepairCards = [buildRepairCard(finding)];
+  for (const ids of [undefined, ["alpha"]]) {
+    input.scanRecord.top_fix_ids = ids;
+    const html = render(CustomerCanonicalRepairs, input);
+    assert.match(html, /Needs verification/);
+    assert.match(html, /Verify before making changes/);
+    assert.match(html, /Pages to check/);
+    assert.doesNotMatch(html, /Confirmed problem|Start here|Start with this fix|All affected URLs/);
+  }
+  input.scanRecord.top_fix_ids = undefined;
+  input.customerRepairCards = [buildRepairCard({
+    ...finding, raw_finding: { repair_observation_samples: [sample], redirect_fetch_evidence: {
+      requested_url: hop.url, redirect_chain: [hop], final_url: hop.location, final_status: 200,
+    } },
+  })];
+  const proven = render(CustomerCanonicalRepairs, input);
+  assert.match(proven, /Confirmed problem/);
+  assert.match(proven, /Start here/);
+  assert.match(proven, /first response HTTP 301/);
+  assert.match(proven, /example.com\/Preferred\//);
 });

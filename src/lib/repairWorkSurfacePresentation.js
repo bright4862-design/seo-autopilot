@@ -32,6 +32,8 @@ export function buildRepairWorkSurfacePresentation({
     presentation: buildFixListPresentation(snapshot, {
       visibleItems: visible,
       initialFixFirstLimit,
+      reviewOnly: scan?.status === "limited" && scan?.result_integrity_verified === true
+        && Array.isArray(scan.top_fix_ids) && scan.top_fix_ids.length === 0,
     }),
     scan,
     markedDoneCount: markedDoneIds.size,

@@ -207,6 +207,7 @@ def extract_page(
     meta_description = clean_text(metadata_evidence.get("selected_value", ""))
     robots = ""
     canonical = ""
+    declared_url = ""
 
     meta_directives: dict[str, list[str]] = {}
     for meta in soup.find_all("meta", attrs={"name": True}):
@@ -221,9 +222,21 @@ def extract_page(
     x_robots_values = header_values(response_headers, "x-robots-tag")
     x_robots_directives = parse_x_robots_tag(x_robots_values)
 
-    canonical_tag = soup.find("link", attrs={"rel": lambda value: value and "canonical" in str(value).lower()})
-    if canonical_tag:
-        canonical = resolve_canonical_href(final_url, canonical_tag.get("href", ""))
+    canonical_links = soup.find_all("link", attrs={"rel": lambda value: value and "canonical" in str(value).lower()}, limit=2)
+    if canonical_links:
+        canonical_tag = canonical_links[0]
+        href = str(canonical_tag.get("href") or "").strip()
+        canonical = resolve_canonical_href(final_url, href)
+        # Preserve the HTML declaration separately from any scanner repair of a
+        # malformed href. Ambiguous declarations cannot support exact evidence.
+        if href and len(canonical_links) == 1 and "canonical" in {token.lower() for token in canonical_tag.get("rel", [])}:
+            if href.startswith(("https://", "http://")):
+                declared_url = href
+            elif href.startswith("/") and not href.startswith("//") and not soup.find("base", href=True):
+                # urljoin can erase an empty query delimiter or collapse
+                # segments. Preserve the exact origin-relative request target.
+                origin = urlparse(final_url)
+                declared_url = f"{origin.scheme}://{origin.netloc}{href}"
 
     h1s = []
     for heading in soup.find_all("h1"):
@@ -311,6 +324,7 @@ def extract_page(
         "canonical": canonical,
         "canonical_url": canonical,
         "canonical_href_resolution_version": CANONICAL_HREF_RESOLUTION_VERSION,
+        **({"_canonical_original_declared_url": declared_url} if declared_url else {}),
         "canonical_status": "self_or_equivalent" if canonical and same_path(final_url or url, canonical) else ("missing" if not canonical else "canonical_to_different_url"),
         "robots": robots,
         "robots_meta": robots,

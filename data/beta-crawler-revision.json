@@ -7,7 +7,7 @@
     "artifact_filter_version": "artifact_filter_v4_wordpress_route_noise",
     "authority_seal_version": "scan_evidence_hmac_sha256_v1",
     "canonical_href_resolution_version": "canonical_href_resolution_v3_published_route_identity",
-    "canonical_target_evidence_version": "canonical_target_evidence_v3_declared_request_path",
+    "canonical_target_evidence_version": "canonical_target_evidence_v4_exact_first_hop",
     "count_copy_version": "count_copy_v2_agreeing_verbs",
     "coverage_authority_evidence_version": "coverage_authority_evidence_v2_authoritative",
     "coverage_authority_version": "coverage_authority_v1_shared_decision",
@@ -75,10 +75,10 @@
     "visible_template_evidence_version": "visible_template_evidence_v3_observation_basis",
     "zero_fix_confidence_version": "python_review_v3_zero_fix_confidence"
   },
-  "fingerprint": "22526f0da5f2fbac",
+  "fingerprint": "ba873e7771cf5e49",
   "git_commit": "",
-  "note": "Candidate for exact canonical requests and separate source or browser-dependent content observations, pending acceptance.",
-  "recorded_at": "2026-11-26T00:53:23.893775+00:00",
+  "note": "Candidate for signed canonical redirect repairs tied to exact first-hop observations across every affected source. Live acceptance pending.",
+  "recorded_at": "2026-11-30T11:17:19.362894+00:00",
   "schema_version": "beta_crawler_revision_v1",
   "status": "candidate"
 }

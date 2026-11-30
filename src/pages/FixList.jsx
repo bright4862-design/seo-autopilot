@@ -1271,11 +1271,11 @@ export function CustomerCanonicalRepairs({ scanRecord, requestedScanId, customer
   );
 }
 
-function CustomerRepairList({ cards = [], websiteUrl = "", explanationForCard, topFixIds }) {
+function CustomerRepairList({ cards = [], websiteUrl = "", explanationForCard, topFixIds, allFindings = false }) {
   const list = Array.isArray(cards) ? cards.filter(Boolean) : [];
   if (list.length === 0) return null;
   const shortlist = serverSelectedPriorityCards(list, topFixIds);
-  const promoted = shortlist?.first.filter(card => card.evidenceClass !== "needs_verification");
+  const promoted = shortlist?.first.filter(card => card.evidenceClass !== "needs_verification" && !card.optionalRedirectShortcut);
   if (promoted?.length) {
     return (
       <section className="mt-8" aria-labelledby="priority-fixes-heading">
@@ -1287,17 +1287,17 @@ function CustomerRepairList({ cards = [], websiteUrl = "", explanationForCard, t
         </div>
         <details className="mt-6 rounded-xl border border-hairline-soft bg-white px-5 py-4">
           <summary className="cursor-pointer text-[14px] font-medium">See all {list.length} fixes</summary>
-          <CustomerRepairList cards={list} websiteUrl={websiteUrl} explanationForCard={explanationForCard} />
+          <CustomerRepairList cards={list} websiteUrl={websiteUrl} explanationForCard={explanationForCard} allFindings />
         </details>
       </section>
     );
   }
 
-  // These are reading groups only. Preserve the authenticated canonical array
-  // instead of regrouping or sorting repairs by their presentation labels.
+  // An explicit empty shortlist means the server selected no immediate fixes.
+  const reviewOnly = (Array.isArray(topFixIds) && topFixIds.length === 0) || list.every(card => card.optionalRedirectShortcut);
   const firstNeedsVerification = list[0].evidenceClass === "needs_verification";
-  const sections = [
-    { key: "start", label: firstNeedsVerification ? "Verify before making changes" : "Start here", cards: list.slice(0, 1) },
+  const sections = allFindings || reviewOnly ? [{ key: "all", cards: list }] : [
+    { key: "start", label: list[0].optionalRedirectShortcut ? "Optional improvement" : firstNeedsVerification ? "Verify before making changes" : "Start here", cards: list.slice(0, 1) },
     { key: "then", label: firstNeedsVerification ? "Other findings" : "Then", cards: list.slice(1) },
   ].filter((section) => section.cards.length > 0);
   const evidenceLabels = unique(list.map((card) => customerEvidenceClassLabel(card.evidenceClass)).filter(Boolean));
@@ -1306,7 +1306,7 @@ function CustomerRepairList({ cards = [], websiteUrl = "", explanationForCard, t
     <div className="mt-10 sm:mt-12" aria-labelledby="customer-fixlist-heading">
       <div className="mb-5 border-b border-hairline pb-4">
         <h2 id="customer-fixlist-heading" className="text-[19px] font-semibold tracking-tight text-ink">
-          Your fixes, in order
+          {allFindings ? "All findings" : reviewOnly ? "Findings to review" : "Your fixes, in order"}
         </h2>
         <p className="mt-1.5 max-w-[65ch] text-[13px] leading-relaxed text-ink-muted">
           Page groups can overlap, so the counts below aren&rsquo;t added up.
@@ -1324,16 +1324,18 @@ function CustomerRepairList({ cards = [], websiteUrl = "", explanationForCard, t
       </div>
 
       {sections.map((section) => (
-        <section key={section.key} className="mt-6 first:mt-0" aria-labelledby={`customer-repair-section-${section.key}`}>
-          <h3 id={`customer-repair-section-${section.key}`} className="text-[10.5px] font-medium uppercase tracking-[0.12em] text-ink-muted">
-            {section.label}
-          </h3>
+        <section key={section.key} className="mt-6 first:mt-0" aria-labelledby={section.label ? `customer-repair-section-${section.key}` : "customer-fixlist-heading"}>
+          {section.label && (
+            <h3 id={`customer-repair-section-${section.key}`} className="text-[10.5px] font-medium uppercase tracking-[0.12em] text-ink-muted">
+              {section.label}
+            </h3>
+          )}
           <div className="mt-1">
             {section.cards.map((card, index) => (
               <CustomerRepairCard
                 key={card.evidence?.mergedFromFixIds?.join("|") || `${section.key}-${index}`}
                 card={card}
-                explanation={explanationForCard?.(card)}
+                explanation={card.optionalRedirectShortcut ? undefined : explanationForCard?.(card)}
                 websiteUrl={websiteUrl}
                 initiallyOpen={section.key === "start" && index === 0}
               />
@@ -2014,7 +2016,7 @@ function FixRow({ item, cms, embedded = false, suggestion: suppliedSuggestion })
   const [showAllPages, setShowAllPages] = useState(false);
   const [copied, setCopied] = useState(false);
   const severe = item.priority === "critical" || item.priority === "high";
-  const cmsSteps = getCmsSteps(cms, item);
+  const cmsSteps = item.optionalRedirectShortcut ? [] : getCmsSteps(cms, item);
   const evidenceItems = buildEvidenceItems(item).slice(0, 4);
   const availableCount = item.affectedPages.length;
   const reportedCount = Math.max(Number(item.pageCount || 0), availableCount);
@@ -2083,7 +2085,9 @@ function FixRow({ item, cms, embedded = false, suggestion: suppliedSuggestion })
             </>
           ) : null}
 
-          {embedded ? (
+          {item.optionalRedirectShortcut ? (
+            <p className="mt-4 max-w-[56ch] text-[13.5px] leading-relaxed">{item.recommendation}</p>
+          ) : embedded ? (
             suggestion.bestApproach ? (
               <>
                 <div className="mt-5 text-[11px] font-semibold uppercase tracking-[0.08em] text-ink-faint">How to approach it</div>

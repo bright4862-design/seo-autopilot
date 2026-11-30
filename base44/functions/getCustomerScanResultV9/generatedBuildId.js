@@ -2,4 +2,4 @@
 // SHA-256 package identity for base44/functions/getCustomerScanResultV9.
 // Every regular package file is covered except generatedBuildId.js itself.
 
-export const FUNCTION_BUILD_ID = "ab4ed37ac27ba3947f024f7525873ac670159ce137d30df5923df310f7ff4009";
+export const FUNCTION_BUILD_ID = "8ba2b38ec23f5b8723d2b3df8f201151347e5c7721a678f53cbbe0d76fa93fc0";

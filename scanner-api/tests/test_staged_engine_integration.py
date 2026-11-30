@@ -24,6 +24,246 @@ from tests import fixtures as fx
 EXPORTER = Path(__file__).resolve().parents[1] / "scripts" / "export_staged_500_fixture.py"
 
 
+
+def assert_python_envelope_crosses_v9_runtime(envelope, function_name):
+    """Use a real fixture-generated packet, not JS-signed synthetic evidence."""
+    root = Path(__file__).resolve().parents[2]
+    package = root / "base44" / "functions" / function_name
+    build_id = (package / "generatedBuildId.js").read_text().split('FUNCTION_BUILD_ID = "')[1].split('"')[0]
+    activation = (package / "entry.ts").read_text().split('BASE44_RUNTIME_ACTIVATION_ID = "')[1].split('"')[0]
+    key = "integration-test-key"
+    identity = {
+        "function_name": function_name, "build_id": build_id,
+        "runtime_activation_id": activation,
+        "release_fingerprint": json.loads((root / "data/beta-crawler-revision.json").read_text())["fingerprint"],
+    }
+
+    def packet(action, payload, nonce):
+        request = {
+            "protocol": "fixlist_worker_runtime_v1", "function_name": function_name,
+            "action": action, "nonce": nonce, "issued_at": int(time.time()),
+            "expected_build_id": build_id, "expected_runtime_activation_id": activation,
+            "payload": payload,
+        }
+        return {"runtime_request": request, "runtime_proof": scan_job.create_authority_seal(request, key)}
+
+    baseline = packet("identity", None, "1" * 32)
+    valid = packet("invoke", envelope, "2" * 32)
+    tampered = packet("invoke", envelope, "3" * 32)
+    tampered["runtime_proof"] = "0" * 64
+    script = """
+      import assert from 'node:assert/strict';
+      import {readFileSync} from 'node:fs';
+      const {identity, packets, key} = JSON.parse(readFileSync(0, 'utf8'));
+      const packagePath = './base44/functions/' + identity.function_name;
+      const {handleWorkerRuntime} = await import(packagePath + '/workerRuntime.js');
+      const {createAuthoritySeal, verifyAuthoritySeal} = await import(packagePath +
+        (identity.function_name === 'persistLimitedScanResultV9' ? '/workerEnvelope.js' : '/authoritySeal.js'));
+      let callbacks = 0;
+      const results = [];
+      for (const packet of packets) {
+        const response = await handleWorkerRuntime(packet, identity, key,
+          {verify: verifyAuthoritySeal, sign: createAuthoritySeal}, async body => {
+            callbacks++;
+            const {proof, ...document} = body;
+            assert.equal(await verifyAuthoritySeal(document, key, proof), true, 'Python inner HMAC mismatch');
+            return Response.json({success: true});
+          });
+        results.push({status: response.status, body: await response.json(), callbacks});
+      }
+      console.log(JSON.stringify(results));
+    """
+    checked = subprocess.run(
+        ["node", "--input-type=module", "-e", script],
+        input=json.dumps({"identity": identity, "packets": [baseline, tampered, valid], "key": key}),
+        text=True, capture_output=True, cwd=root, timeout=30,
+    )
+    assert checked.returncode == 0, checked.stderr
+    results = json.loads(checked.stdout)
+    assert [(row["status"], row["callbacks"]) for row in results] == [(200, 0), (403, 0), (200, 1)], [
+        (row["status"], row["callbacks"], row["body"].get("error_code")) for row in results
+    ]
+    for index, original in ((0, baseline), (2, valid)):
+        receipt = results[index]["body"]["_worker_runtime"]
+        assert receipt["proof"] == scan_job.create_authority_seal(receipt["receipt"], key)
+        assert receipt["receipt"] == {
+            **identity, "protocol": "fixlist_worker_runtime_v1",
+            "action": original["runtime_request"]["action"], "nonce": original["runtime_request"]["nonce"],
+            "http_status": 200,
+        }
+
+
+def assert_complete_writer_recovers_preview_commit(envelope, scan):
+    """Physical writer and independent reader with a genuine Python-signed packet."""
+    root = Path(__file__).resolve().parents[2]
+    name = "persistDurableScanAuthorityV9"
+    package = root / "base44" / "functions" / name
+    build = (package / "generatedBuildId.js").read_text().split('FUNCTION_BUILD_ID = "')[1].split('"')[0]
+    activation = (package / "entry.ts").read_text().split('BASE44_RUNTIME_ACTIVATION_ID = "')[1].split('"')[0]
+    key = "integration-test-key"
+    packets = []
+    for nonce in ("4" * 32, "5" * 32, "6" * 32):
+        request = {
+            "protocol": "fixlist_worker_runtime_v1", "function_name": name,
+            "action": "invoke", "nonce": nonce, "issued_at": int(time.time()),
+            "expected_build_id": build, "expected_runtime_activation_id": activation,
+            "payload": envelope,
+        }
+        packets.append({"runtime_request": request, "runtime_proof": scan_job.create_authority_seal(request, key)})
+    script = r"""
+      import assert from 'node:assert/strict';
+      import {readFileSync} from 'node:fs';
+      import {pathToFileURL} from 'node:url';
+      import {resolve} from 'node:path';
+      import ts from 'typescript';
+      const {scan, packets, key} = JSON.parse(readFileSync(0,'utf8'));
+      const input = packets[0].runtime_request.payload, identity = input.identity;
+      const clone = structuredClone;
+      let run = {...scan,status:'reviewing',normalized_domain:identity.normalized_domain,
+        admission_access_id:'fixture_access',admission_release_state:'pending'};
+      const project = {id:identity.project_id,owner_user_id:identity.owner_user_id,website_url:scan.website_url};
+      let writes=0, previewWrites=0, releaseCalls=0;
+      const matches = (row,query) => Object.entries(query).every(([k,v])=>row[k]===v);
+      function table(prefix) {
+        const rows=new Map(); let count=0;
+        return {
+          get:async id=>clone(rows.get(id)??null),
+          filter:async query=>clone([...rows.values()].filter(row=>matches(row,query))),
+          create:async fields=>{writes++;const row={...clone(fields),id:prefix+(++count)};rows.set(row.id,row);return clone(row);},
+          update:async(id,fields)=>{assert.ok(rows.has(id));writes++;Object.assign(rows.get(id),clone(fields));return clone(rows.get(id));},
+          delete:async id=>{assert.ok(rows.delete(id));writes++;},
+        };
+      }
+      const entities={
+        ScanRun:{get:async id=>id===run.id?clone(run):null,
+          update:async(id,fields)=>{
+            assert.equal(id,run.id);writes++;Object.assign(run,clone(fields));
+            if(Object.hasOwn(fields,'customer_preview_proof') && ++previewWrites===1)
+              throw new Error('synthetic lost preview update response');
+            return clone(run);
+          }},
+        BusinessProject:{get:async id=>id===project.id?clone(project):null},
+        FixList:table('list_'),FixItem:table('item_'),
+      };
+      const email='fixture@example.test';
+      const access={id:'fixture_access',owner_user_id:identity.owner_user_id,user_email:email,
+        access_status:'active',has_full_access:true,plan_id:'standard150_lifetime',
+        grant_source:'manual_grant',app_id:'6a498732ec779dfaaeab0e53',granted_at:scan.started_at};
+      const secret=name=>({SCAN_EVIDENCE_SIGNING_KEY:key,
+        SCAN_ADMISSION_COORDINATOR_URL:'https://coordinator.example',BETA_SCAN_ADMISSION_ENABLED:'true'})[name]??'';
+      // No real outbound request: only the exact synthetic release endpoint is permitted.
+      globalThis.fetch=async(url,opts)=>{
+        assert.equal(url,'https://coordinator.example/release');
+        const payload=JSON.parse(opts.body);
+        assert.equal(payload.scan_id,identity.scan_id);
+        assert.equal(payload.owner_user_id,identity.owner_user_id);
+        assert.equal(payload.terminal_status,'complete');
+        releaseCalls++;
+        return Response.json({success:true,outcome:'released',scan_id:identity.scan_id,
+          request_id:identity.request_id,barrier_generation:scan.admission_barrier_generation,
+          claim_sequence:scan.admission_claim_sequence});
+      };
+      async function load(name,sdk){
+        const dir=pathToFileURL(resolve('base44/functions',name)+'/');
+        const source=readFileSync(new URL('entry.ts',dir),'utf8');
+        const paths=[...new Set([...source.matchAll(/from\s+["'](\.\/[^"']+)["']/g)].map(m=>m[1]))];
+        const modules=Object.fromEntries(await Promise.all(paths.map(async path=>[path,await import(new URL(path,dir))])));
+        const compiled=ts.transpileModule(source,{compilerOptions:{module:ts.ModuleKind.CommonJS,target:ts.ScriptTarget.ES2022}}).outputText;
+        let handler;
+        new Function('exports','require','Deno',compiled)({},name=>{
+          if(name.startsWith('npm:@base44/sdk@'))return {createClientFromRequest:sdk};
+          if(name==='base44:runtime')return {secrets:{get:secret}};
+          assert.ok(Object.hasOwn(modules,name),name);return modules[name];
+        },{serve:callback=>{handler=callback;},env:{get:()=>''}});
+        assert.equal(typeof handler,'function');return handler;
+      }
+      const writer=await load('persistDurableScanAuthorityV9',()=>({asServiceRole:{entities}}));
+      async function call(handler,name,body){
+        const response=await handler(new Request('https://base44.example/functions/'+name,{
+          method:'POST',headers:{'content-type':'application/json','X-FixList-Worker':'scan_job_worker_v1_cloud_tasks'},
+          body:JSON.stringify(body)}));
+        return {status:response.status,body:await response.json()};
+      }
+      const write=packet=>call(writer,'persistDurableScanAuthorityV9',packet);
+      const first=await write(packets[0]);
+      assert.equal(first.status,500,JSON.stringify(first.body));
+      assert.equal(first.body.error_code,'durable_authority_failed');
+      assert.equal(run.status,'complete');
+      assert.equal(run.staged_writer_request_proof,input.proof);
+      assert.match(run.customer_preview_proof,/^[0-9a-f]{64}$/);
+      assert.equal(run.admission_release_state,'pending');
+      assert.equal(releaseCalls,0);assert.equal(previewWrites,1);
+      const original=clone(run), lists=await entities.FixList.filter({}), items=await entities.FixItem.filter({});
+      assert.equal(lists.length,1);assert.equal(items.length,lists[0].total_fixes);
+      const recovered=await write(packets[1]);
+      assert.equal(recovered.status,200,JSON.stringify(recovered.body));
+      assert.equal(recovered.body.replayed,true);
+      assert.equal(recovered.body.fixListId,original.fix_list_id);
+      assert.equal(run.admission_release_state,'released');
+      for(const field of ['authority_proof','customer_preview_proof','customer_preview_payload'])
+        assert.equal(run[field],original[field]);
+      assert.equal(previewWrites,1);assert.equal(releaseCalls,1);
+      assert.deepEqual(await entities.FixList.filter({}),lists);
+      assert.deepEqual(await entities.FixItem.filter({}),items);
+      const after=writes, repeated=await write(packets[2]);
+      assert.equal(repeated.status,200,JSON.stringify(repeated.body));
+      assert.equal(repeated.body.replayed,true);assert.equal(releaseCalls,1);assert.equal(writes,after);
+      async function reopen(paid,caller=identity.owner_user_id){
+        const reader=await load('getCustomerScanResultV9',()=>({
+          auth:{me:async()=>({id:caller,email})},
+          asServiceRole:{entities:{...entities,Access:{filter:async query=>paid&&matches(access,query)?[clone(access)]:[]}}},
+        }));
+        return call(reader,'getCustomerScanResultV9',{action:'get',scan_id:identity.scan_id});
+      }
+      const full=await reopen(true), preview=await reopen(false);
+      for(const customer of [full,preview]){
+        assert.equal(customer.status,200,JSON.stringify(customer.body));
+        assert.equal(customer.body.authority_verified,true);
+        assert.equal(customer.body.fix_list_id,original.fix_list_id);
+        assert.equal(JSON.stringify(customer.body).includes(input.proof),false);
+        assert.equal(JSON.stringify(customer.body).includes('staged_writer_request_proof'),false);
+      }
+      assert.equal(full.body.access,'full');assert.equal(full.body.run.page_cap,150);
+      assert.equal(full.body.fixItems.length,items.length);
+      assert.equal(preview.body.access,'preview');assert.ok(preview.body.fixItems.length<=2);
+      assert.equal((await reopen(true,'foreign_owner')).status,404);
+      // A real full-authority HMAC is not a valid preview HMAC, despite
+      // having the same key and shape. Neither read path may mutate storage.
+      assert.notEqual(original.authority_proof,original.customer_preview_proof);
+      run.customer_preview_proof=original.authority_proof;
+      const wrongDomain=await reopen(false);
+      assert.equal(wrongDomain.status,409,JSON.stringify(wrongDomain.body));
+      assert.equal(wrongDomain.body.error_code,'result_preview_invalid');
+      const paidWhilePreviewInvalid=await reopen(true);
+      assert.equal(paidWhilePreviewInvalid.status,200);
+      assert.deepEqual(paidWhilePreviewInvalid.body,full.body);
+      run.customer_preview_proof=original.customer_preview_proof;
+      const restoredPreview=await reopen(false);
+      assert.equal(restoredPreview.status,200);
+      assert.deepEqual(restoredPreview.body,preview.body);
+      assert.equal(writes,after);
+      console.log(JSON.stringify([first,recovered,repeated].map(row=>({status:row.status,receipt:row.body._worker_runtime}))));
+    """
+    checked = subprocess.run(
+        ["node", "--input-type=module", "-e", script],
+        input=json.dumps({"scan": scan, "packets": packets, "key": key}),
+        text=True, capture_output=True, cwd=root, timeout=60,
+    )
+    assert checked.returncode == 0, checked.stderr
+    results = json.loads(checked.stdout)
+    assert [row["status"] for row in results] == [500, 200, 200]
+    for packet, result in zip(packets, results, strict=True):
+        receipt = result["receipt"]
+        assert receipt["proof"] == scan_job.create_authority_seal(receipt["receipt"], key)
+        assert receipt["receipt"] == {
+            "protocol": "fixlist_worker_runtime_v1", "function_name": name,
+            "action": "invoke", "nonce": packet["runtime_request"]["nonce"],
+            "build_id": build, "runtime_activation_id": activation,
+            "release_fingerprint": json.loads((root / "data/beta-crawler-revision.json").read_text())["fingerprint"],
+            "http_status": result["status"],
+        }
+
+
 @pytest.mark.asyncio
 async def test_rate_limited_stage_finalizes_saved_evidence_without_more_requests(mock_network, monkeypatch):
     origin = "https://staged-throttle.example"
@@ -104,6 +344,7 @@ async def test_rate_limited_stage_finalizes_saved_evidence_without_more_requests
     assert canonicals[f"{origin}/late-canonical"]["canonical_target_evidence_source"] == "rate_limit"
     assert result["findings"]
     assert scan["status"] == "limited" and len(limited_writes) == 1
+    assert_python_envelope_crosses_v9_runtime(limited_writes[0], "persistLimitedScanResultV9")
 
 
 def test_exporter_writes_deterministic_static_site_and_refuses_replacement(tmp_path):
@@ -264,6 +505,36 @@ async def test_staged_scan_commits_batches_under_signed_contact_grants(mock_netw
         envelope = scan_job.build_completion_envelope(scan, result, review, "integration-test-key")
     assert len(json.dumps(envelope)) < len(json.dumps(original_envelope))
     assert envelope["scan"]["result_ready_at"] == result["result_ready_at"]
+    if page_cap == 150:
+        assert_python_envelope_crosses_v9_runtime(envelope, "persistDurableScanAuthorityV9")
+        # The raw review/envelope above intentionally bypasses complete_authority.
+        # Capture the real finalizer's signed packet, including measured acceptance
+        # evidence; do not manufacture telemetry or weaken the writer's gate.
+        captured = []
+
+        async def read_reviewing(client, scan_id):
+            assert scan_id == scan["id"]
+            return {**scan, "status": "reviewing"}
+
+        async def capture_writer(client, function_name, packet, fresh):
+            assert function_name == "persistDurableScanAuthorityV8"
+            captured.append(packet)
+            return {"status_code": 500, "body": {"success": False}}
+
+        with monkeypatch.context() as capture:
+            capture.setattr(scan_job, "read_scan_run", read_reviewing)
+            capture.setattr(scan_job, "invoke_completion_writer", capture_writer)
+            with scan_job.worker_function_generation("V9"):
+                outcome = await scan_job.complete_authority(
+                    None, {**scan, "status": "reviewing"}, result,
+                    "integration-test-key", review=review,
+                )
+        assert outcome["failure_code"] == "persistence_unavailable", outcome
+        assert len(captured) == 1
+        measured = captured[0]
+        assert measured["scan"]["worker_peak_memory_bytes"] > 0
+        assert measured["review"]["classification_integrity"]["state"]
+        assert_complete_writer_recovers_preview_commit(measured, scan)
     (tmp_path / f"completion-{page_cap}.json").write_text(json.dumps(envelope))
     script = """
       import assert from 'node:assert/strict';

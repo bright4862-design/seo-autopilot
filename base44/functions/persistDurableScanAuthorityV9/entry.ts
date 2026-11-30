@@ -53,7 +53,7 @@ function releaseAdmission(options = {}) {
 // a compiled worker when entry.ts stayed byte-identical while an imported
 // handler changed. Keeping the active release fingerprint in the entry module
 // guarantees every release-fingerprint move changes the deployed entry bytes.
-const BASE44_HANDLER_RELEASE_FINGERPRINT = "22526f0da5f2fbac";
+const BASE44_HANDLER_RELEASE_FINGERPRINT = "ba873e7771cf5e49";
 
 function normalizeAttempt(value) {
   const parsed = Number(value);
@@ -189,6 +189,9 @@ async function dispatchWorkerRequest(req: Request, body, secret: string) {
       throw new RequestProblem(409, "terminal_authority_rejected", "This scan attempt is already terminal.");
     }
     if (scanStatus === "complete") {
+      if (scan.staged_writer_request_proof && scan.staged_writer_request_proof !== proof) {
+        throw new RequestProblem(409, "terminal_authority_rejected", "The original staged completion is required.");
+      }
       if (scan.authority_proof && scan.fix_list_id) {
         const replayFixList = await entities.FixList.get(scan.fix_list_id).catch(() => null);
         const replayItems = replayFixList?.id
@@ -332,7 +335,10 @@ async function dispatchWorkerRequest(req: Request, body, secret: string) {
     await reconcileFixItems(entities, fixList.id, finalRows.fixItems);
     await assertAttemptStillActive(entities, identity.scan_id, claimedAttempt);
     const { attempt_count: _finalAttempt, ...finalScanFields } = finalRows.scanRun;
-    await entities.ScanRun.update(identity.scan_id, finalScanFields);
+    await entities.ScanRun.update(identity.scan_id, {
+      ...finalScanFields,
+      ...(scan.pipeline_mode === "staged" ? { staged_writer_request_proof: proof } : {}),
+    });
 
     const persistedScan = await entities.ScanRun.get(identity.scan_id);
     const finalPersistedFixList = await entities.FixList.get(fixList.id);
@@ -348,6 +354,7 @@ async function dispatchWorkerRequest(req: Request, body, secret: string) {
     });
     const authorityPersisted = Boolean(
       persistedScan?.status === "complete"
+      && (scan.pipeline_mode !== "staged" || persistedScan.staged_writer_request_proof === proof)
       && persistedScan?.authority_proof === finalAuthorityProof
       && persistedScan?.authority_seal_version === persistedAuthoritySnapshot.version
       && persistedScan?.authority_sealed_at === persistedAuthoritySnapshot.sealed_at

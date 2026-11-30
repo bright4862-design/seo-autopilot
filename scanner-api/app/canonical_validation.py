@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
+import json
 import time
 from collections import Counter
 from urllib.parse import urldefrag, urljoin, urlparse
@@ -12,11 +14,14 @@ from .finalize_probe_guard import (
     FinalizeProbeSuppressed,
 )
 from .redirect_validation import _comparable_origin_key
+from .repair_coverage import PUBLISHED_EVIDENCE_URL_IDENTITY_VERSION, published_evidence_url_key
 from .robots_policy import SCANNER_USER_AGENT, SEARCH_USER_AGENT, annotate_robots_evidence
 from .security import DEFAULT_MAX_DECODED_RESPONSE_BYTES, safe_get_once
 
 
-CANONICAL_TARGET_EVIDENCE_VERSION = "canonical_target_evidence_v3_declared_request_path"
+CANONICAL_TARGET_EVIDENCE_VERSION = "canonical_target_evidence_v4_exact_first_hop"
+CANONICAL_REDIRECT_RULE_VERSION = "canonical_target_redirect_v1_exact_declared_first_hop_all_affected"
+_REDIRECT_STATUSES = {301, 302, 303, 307, 308}
 DEFAULT_MAX_TARGETS = 20
 DEFAULT_CONCURRENCY = 4
 DEFAULT_REQUEST_TIMEOUT_SECONDS = 8.0
@@ -211,7 +216,18 @@ async def _fetch_target(
     status_code = int(getattr(response, "status_code", 0) or 0)
     if 300 <= status_code < 400:
         location = str(response.headers.get("location") or "")
+        request_url = ""
+        if (
+            status_code in _REDIRECT_STATUSES and getattr(client, "follow_redirects", None) is False
+            and location and location == location.strip()
+            and getattr(response.headers, "get_list", lambda _: [])("location") == [location]
+        ):
+            try:
+                request_url = str(response.request.url)
+            except (AttributeError, RuntimeError):
+                pass
         return {
+            "first_hop_request_url": request_url,
             "state": "target_redirected",
             "target_url": target,
             "status_code": status_code,
@@ -259,6 +275,14 @@ async def _fetch_target(
     return _evidence_from_page(target_page, target, "validation")
 
 
+def _first_hop_observation_id(source: str, target: str, status: int, location: str) -> str:
+    # Bind the producer observation to the exact source and existing output
+    # fields without duplicating customer URLs in each saved page. The writer
+    # authenticates the resulting repair in the completion envelope.
+    wire = json.dumps([source, target, status, location], ensure_ascii=True, separators=(",", ":"))
+    return hashlib.sha256(wire.encode("ascii")).hexdigest()
+
+
 def _apply_evidence(page: dict, target: str, evidence: dict) -> None:
     state = str(evidence.get("state") or "unknown_access_limited")
     target_canonical = _normalize_url(evidence.get("target_canonical"))
@@ -268,6 +292,16 @@ def _apply_evidence(page: dict, target: str, evidence: dict) -> None:
         elif target_canonical != target:
             state = "canonical_chain"
 
+    if (
+        evidence.get("first_hop_request_url") == target == page.get("_canonical_original_declared_url")
+        and target == page.get("canonical")
+        and evidence.get("status_code") in _REDIRECT_STATUSES
+        and published_evidence_url_key(page.get("final_url"))
+        and published_evidence_url_key(evidence.get("location"))
+    ):
+        page["canonical_first_hop_observation_id"] = _first_hop_observation_id(
+            page["final_url"], target, evidence["status_code"], evidence["location"],
+        )
     page.update({
         "canonical_target_validation_version": CANONICAL_TARGET_EVIDENCE_VERSION,
         "canonical_target_url": target,
@@ -280,6 +314,63 @@ def _apply_evidence(page: dict, target: str, evidence: dict) -> None:
         "canonical_target_evidence_source": str(evidence.get("evidence_source") or "unknown"),
         "canonical_target_checked": state not in {"not_checked_due_to_deadline", "not_checked_due_to_limit"},
     })
+
+
+def attest_canonical_redirect_repairs(items: list[dict], pages: list[dict], *, scan_origin: str, identity_version: str) -> None:
+    """Version the final site-wide repair only from complete first-hop observations."""
+    repairs = [item for item in items if item.get("rule") == "canonical_target_redirect"]
+    for item in repairs:
+        if item.get("rule_definition_version") == CANONICAL_REDIRECT_RULE_VERSION:
+            item.pop("rule_definition_version")
+    if not repairs or identity_version != PUBLISHED_EVIDENCE_URL_IDENTITY_VERSION:
+        return
+
+    # This rule groups all redirecting declarations across the site. Compare
+    # against the full page population before either evidence/display sample cap.
+    redirect_sources = set()
+    observations = {}
+    for page in pages:
+        source = published_evidence_url_key(page.get("final_url"))
+        redirected = page.get("canonical_target_state") == "target_redirected"
+        if redirected:
+            if not source:
+                return
+            redirect_sources.add(source)
+        if not source:
+            continue
+        proof = page.get("canonical_first_hop_observation_id")
+        target = page.get("canonical")
+        status = page.get("canonical_target_status_code")
+        location = page.get("canonical_target_redirect_location")
+        observation = None
+        if (redirected and proof and target == page.get("canonical_target_url")
+                and page.get("canonical_target_validation_version") == CANONICAL_TARGET_EVIDENCE_VERSION
+                and page.get("canonical_target_checked") is True and not page.get("canonical_target_fetch_error")
+                and page.get("canonical_status") == "canonical_to_different_url"
+                and page.get("canonical_target_indexability_state") == "Redirected"
+                and type(status) is int and status in _REDIRECT_STATUSES and published_evidence_url_key(target)
+                and published_evidence_url_key(location) and page.get("canonical_target_evidence_source") == "validation"
+                and proof == _first_hop_observation_id(page["final_url"], target, status, location)):
+            observation = (target, status, location)
+        if source in observations and observations[source] != observation:
+            observation = None
+        observations[source] = observation
+
+    if not redirect_sources or any(not observations[key] for key in redirect_sources):
+        return
+    for item in repairs:
+        if (item.get("rule_definition_version") or item.get("evidence_class") != "confirmed_problem"
+                or item.get("evidence_status") != "confirmed" or item.get("verification_state") != "verified"
+                or item.get("affected_pages_complete") is not True or item.get("affected_page_count_is_lower_bound")):
+            continue
+        affected = item.get("affected_pages")
+        if not isinstance(affected, list) or not affected:
+            continue
+        keys = {published_evidence_url_key(url, scan_origin=scan_origin) for url in affected}
+        if (keys == redirect_sources and len(keys) == len(affected) == item.get("page_count")
+                and all(item.get(field, len(keys)) == len(keys) for field in
+                        ("affected_page_count", "affected_reported", "affected_observed", "affected_eligible"))):
+            item["rule_definition_version"] = CANONICAL_REDIRECT_RULE_VERSION
 
 
 async def validate_canonical_targets(
@@ -297,6 +388,7 @@ async def validate_canonical_targets(
     for page in pages:
         # A terminal response describes the final address. Its 200 cannot
         # establish the status of the earlier address in a redirect chain.
+        page.pop("canonical_first_hop_observation_id", None)
         served_url = _normalize_url(page.get("final_url") or page.get("url"))
         if served_url:
             page_by_url.setdefault(served_url, page)

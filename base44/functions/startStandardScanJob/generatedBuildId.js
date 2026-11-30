@@ -2,4 +2,4 @@
 // SHA-256 package identity for base44/functions/startStandardScanJob.
 // Every regular package file is covered except generatedBuildId.js itself.
 
-export const FUNCTION_BUILD_ID = "fd84bb03e361df9d65b7336d0810f93fdd1fbc5ecd22158ed1ff97e960d5f27a";
+export const FUNCTION_BUILD_ID = "bd730dae1b81f9b3f4bbfd6a40a36a451192f661166a5c08823a80276efbdb93";

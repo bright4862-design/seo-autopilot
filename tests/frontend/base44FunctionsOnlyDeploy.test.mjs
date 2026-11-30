@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { chmodSync, cpSync, mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { spawnSync } from "node:child_process";
+import { execFileSync, spawnSync } from "node:child_process";
 import test from "node:test";
 
 const script = "scripts/deploy-base44-beta-functions.sh";
@@ -103,11 +103,31 @@ fixlist_publish_v9_packages() (
 )
 `);
   if (publishSite) {
+    cpSync("scripts/build-published-pilot-site.sh", join(root, "scripts", "build-published-pilot-site.sh"));
+    cpSync("package-lock.json", join(root, "package-lock.json"));
+    mkdirSync(join(root, "base44"));
+    cpSync("base44/config.jsonc", join(root, "base44/config.jsonc"));
     cpSync(functionVerifier, join(root, functionVerifier));
     writeFileSync(join(root, "scripts", "verify-base44-site.sh"), `#!/usr/bin/env bash
+if (( $# )); then
+  [[ "$#" == 2 && "$1" == --published-pilot && "$2" == PAID_PILOT ]] || exit 34
+  [[ "$EXPECTED_SOURCE_SHA $2" == "$(cat "$TEST_CLI_CALLS.uploaded")" ]] || exit 35
+fi
 printf 'site-verified\\n' >> "$TEST_MUTATIONS"
 `);
     writeFileSync(join(root, "bin", "npm"), `#!/usr/bin/env bash
+set -eu
+if [[ "$1" == ci ]]; then
+  [[ "$PWD" != "$TEST_CHECKOUT" && ! -e node_modules ]]
+  mkdir -p node_modules/@base44/sdk
+  node -e 'const locked = require("./package-lock.json").packages["node_modules/@base44/sdk"].version; console.log(JSON.stringify({version:process.env.TEST_SDK_VERSION || locked}));' > node_modules/@base44/sdk/package.json
+elif [[ "$VITE_SCAN_FUNCTION_GENERATION" == PAID_PILOT ]]; then
+  [[ "$PWD" != "$TEST_CHECKOUT" && "$2" == build ]]
+  mkdir dist
+  echo "$VITE_FIXLIST_SOURCE_SHA $VITE_SCAN_FUNCTION_GENERATION" > dist/index.html
+else
+  [[ "$PWD" == "$TEST_CHECKOUT" && -z "$VITE_SCAN_FUNCTION_GENERATION" ]]
+fi
 printf 'npm %s\\n' "$*" >> "$TEST_CLI_CALLS"
 if [[ "\${TEST_INTAKE_REOPEN_AFTER_BUILD:-}" == yes ]]; then touch "$TEST_CLI_CALLS.intake-open"; fi
 `, { mode: 0o755 });
@@ -148,6 +168,11 @@ case "$3 $4" in
     ;;
   'functions list') cat "$TEST_CLI_CALLS.inventory" ;;
   'site deploy')
+    if [[ "\${FIXLIST_PUBLISHED_PAID_500_PILOT:-false}" == true ]]; then
+      [[ "$PWD" != "$TEST_CHECKOUT" && "$5 $6" == "--no-build --yes" ]] || exit 32
+      [[ "$(ls -A)" == $'base44\ndist' && "$(ls -A base44)" == config.jsonc ]] || exit 36
+      cp dist/index.html "$TEST_CLI_CALLS.uploaded" || exit 33
+    fi
     : > "$TEST_CLI_CALLS.inventory"
     touch "$TEST_CLI_CALLS.main-advanced"
     exit "\${TEST_SITE_STATUS:-0}"
@@ -172,6 +197,7 @@ esac
       PROBE_ATTEMPTS: "1",
       TEST_STALE_FUNCTION: staleFunction,
       TEST_FAKE_CLI: fakeCli,
+      TEST_CHECKOUT: root,
       TEST_CLI_CALLS: calls,
       TEST_MUTATIONS: mutations,
       ...extraEnv,
@@ -245,12 +271,70 @@ test("site publisher deploys and probes exact V9 and retained V8 both before and
     `active-restore ${physicalV9.join(" ")}`,
     `${cli} functions list`,
     ...probes,
+    "probe ownerScanDebugControl",
   ]);
   assert.match(contents(f.mutations), /verify --staged/);
   assert.match(contents(f.mutations), /release-guard-ran .*--base44-v9 site-and-functions/);
   assert.equal(contents(f.mutations).match(/current-main/g)?.length, 1);
   assert.match(contents(f.mutations), /site-verified/);
   assert.match(result.stdout, /BASE44_SITE_AND_BACKEND_DEPLOYED/);
+});
+
+test("paid 500 publisher uploads and checks the isolated lock build after the acceptance guard", t => {
+  const f = fixture({ editRoutes: selectV9, publishSite: true });
+  t.after(() => rmSync(f.root, { recursive: true, force: true }));
+  const git = (...args) => execFileSync("git", args, { cwd: f.root, encoding: "utf8" }).trim();
+  git("init", "-q");
+  git("add", ".");
+  git("-c", "user.name=Fixture", "-c", "user.email=fixture@example.test", "commit", "-qm", "Fixture");
+  const sourceSha = git("rev-parse", "HEAD");
+  const staleSdk = join(f.root, "node_modules/@base44/sdk");
+  mkdirSync(staleSdk, { recursive: true });
+  writeFileSync(join(staleSdk, "package.json"), '{"version":"0.0.0-local"}');
+
+  const settings = { SOURCE_SHA: sourceSha, CONFIRM: sourceSha, FIXLIST_PUBLISHED_PAID_500_PILOT: "true" };
+  const bad = f.run("site-and-functions", { ...settings, TEST_SDK_VERSION: "0.0.0-stale" });
+  assert.notEqual(bad.status, 0);
+  assert.match(bad.stderr, /differs from the reviewed dependency lock/);
+  assert.doesNotMatch(contents(f.calls), /active-preflight|functions deploy|site deploy/);
+  assert.match(contents(f.mutations), /release-guard-ran .*--base44-v9 site-and-functions/);
+
+  const result = f.run("site-and-functions", settings);
+  assert.equal(result.status, 0, result.stderr);
+  assert.equal(contents(f.calls + ".uploaded").trim(), sourceSha + " PAID_PILOT");
+  assert.match(contents(f.calls), /npm run build[\s\S]*active-preflight[\s\S]*site deploy --no-build --yes[\s\S]*active-restore[\s\S]*probe ownerScanDebugControl/);
+  assert.match(contents(f.mutations), /site-verified/);
+});
+
+test("a requested paid 500 build cannot publish from the V8 manifest", t => {
+  const f = fixture({ publishSite: true });
+  t.after(() => rmSync(f.root, { recursive: true, force: true }));
+  const result = f.run("site-and-functions", { FIXLIST_PUBLISHED_PAID_500_PILOT: "true" });
+  assert.equal(result.status, 2, result.stderr);
+  assert.match(result.stderr, /requires the accepted V9 public routes/);
+  assert.equal(contents(f.calls), "");
+});
+
+test("site release attests owner-debug only after post-site restoration, and labels payment packages unverified", (t) => {
+  const f = fixture({ editRoutes: selectV9, publishSite: true });
+  t.after(() => rmSync(f.root, { recursive: true, force: true }));
+  const result = f.run("site-and-functions");
+  assert.equal(result.status, 0, result.stderr);
+  const calls = contents(f.calls);
+  assert.equal(calls.split("\n").filter((line) => line === "probe ownerScanDebugControl").length, 1);
+  assert.ok(calls.indexOf("site deploy --no-build --yes") < calls.indexOf("probe ownerScanDebugControl"));
+  assert.match(result.stdout, /build_verified=[^\n]*ownerScanDebugControl/);
+  assert.match(result.stdout, /build_unverified=createAccessCheckout stripeWebhook/);
+});
+
+test("stale owner-debug package after site reconciliation blocks success without making further writes", (t) => {
+  const f = fixture({ editRoutes: selectV9, publishSite: true, staleFunction: "ownerScanDebugControl" });
+  t.after(() => rmSync(f.root, { recursive: true, force: true }));
+  const result = f.run("site-and-functions");
+  assert.equal(result.status, 1, result.stderr);
+  assert.match(result.stderr, /FUNCTION_BUILD_MISMATCH name=ownerScanDebugControl/);
+  assert.match(contents(f.calls), /site deploy[\s\S]*functions deploy[\s\S]*probe ownerScanDebugControl/);
+  assert.doesNotMatch(result.stdout, /BASE44_SITE_AND_BACKEND_DEPLOYED/);
 });
 
 test("a failed site upload still restores the pinned V9 and V8 inventory", (t) => {

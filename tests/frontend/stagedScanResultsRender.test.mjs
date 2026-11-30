@@ -7,6 +7,11 @@ import React from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import { build } from "esbuild";
 import { buildScanRunFields } from "../../src/lib/scanRunModel.js";
+import { buildCustomerProjection } from "../../base44/functions/getCustomerScanResultV9/projection.js";
+import { buildLimitedResultSnapshot, createLimitedResultProof, limitedRowsFromSnapshot } from "../../base44/functions/persistLimitedScanResultV9/limitedResultIntegrity.js";
+import { verifyLimitedResultProof } from "../../base44/functions/getCustomerScanResultV9/limitedResultIntegrity.js";
+import { buildRepairWorkSurfacePresentation } from "../../src/lib/repairWorkSurfacePresentation.js";
+import { buildRepairCard } from "../../src/lib/repairCardModel.js";
 
 const result = await build({
   entryPoints: [resolve("src/pages/FixList.jsx")], bundle: true, write: false,
@@ -14,7 +19,7 @@ const result = await build({
   external: ["react", "react/*", "react-dom", "react-dom/*", "react-router-dom"],
   plugins: [{ name: "no-remote-services", setup(builder) {
     builder.onLoad({ filter: /\/src\/pages\/FixList\.jsx$/ }, ({ path }) => ({
-      contents: `${readFileSync(path, "utf8")}\nexport { PreviewResultState };`, loader: "jsx",
+      contents: `${readFileSync(path, "utf8")}\nexport { FixRow, PreviewResultState, RepairWorkSurface };`, loader: "jsx",
     }));
     builder.onResolve({ filter: /\/api\/base44Client(?:\.js)?$/ }, () => ({ path: "client", namespace: "fixture" }));
     builder.onLoad({ filter: /.*/, namespace: "fixture" }, () => ({ contents: "export const base44 = {};" }));
@@ -24,6 +29,106 @@ const module = { exports: {} };
 new Function("require", "module", "exports", result.outputFiles[0].text)(createRequire(import.meta.url), module, module.exports);
 const { CustomerCanonicalRepairs, CustomerResultsSummary, PreviewResultState } = module.exports;
 const render = (component, props) => renderToStaticMarkup(React.createElement(component, props));
+
+test("a verified optional homepage shortcut keeps its guidance in full and limited customer cards", () => {
+  const { FixRow, prepareCustomerPageRecommendations } = module.exports;
+  const title = "Optional shortcut to the language homepage";
+  const row = {
+    fix_id: "locale-entry", rule: "redirect_chain", issue_title: title, priority: "low", evidence_status: "confirmed",
+    page_url: "https://funbooker.com/", affected_pages: ["https://funbooker.com/"],
+    raw_finding: { non_scoring: true, score_impact: 0, redirect_fetch_evidence: {
+      classification: "redirect_to_usable_page", final_status: 200, final_url: "https://www.funbooker.com/fr/",
+    } },
+  };
+  const record = { website_url: row.page_url, recommendations: [row] };
+  const [limited] = prepareCustomerPageRecommendations(record);
+  const limitedHtml = render(FixRow, { item: limited, embedded: true });
+  assert.match(limitedHtml, /Optional shortcut to the language homepage/);
+  assert.match(limitedHtml, /You can keep the current redirects/);
+  assert.doesNotMatch(limitedHtml, /Change the first redirect|Fix the source links|Step-by-step instructions/);
+
+  const savedAdvice = "You can redirect the bare domain directly to the language homepage to save one request.";
+  const full = { ...row, evidence_class: "opportunity", action_priority: "review",
+    plain_english_explanation: "Both redirects work. The final language homepage returned indexable HTML.",
+    recommended_value: savedAdvice };
+  const scanRecord = { ...record, id: "test-scan", scan_id: "test-scan", customer_access: "full", status: "complete",
+    authority_verified: true, release_gate_eligible: true, is_authoritative: true, total_fixes: 1, recommendations: [full] };
+  const card = buildRepairCard(prepareCustomerPageRecommendations(scanRecord)[0]);
+  const fullHtml = render(CustomerCanonicalRepairs, { scanRecord, requestedScanId: scanRecord.id, customerRepairCards: [card] });
+  assert.equal(card.actionPriority, "review");
+  assert.equal(card.title, title);
+  assert.match(fullHtml, /Both redirects work/);
+  assert.ok(fullHtml.includes(savedAdvice));
+  assert.doesNotMatch(fullHtml, /ask your website maintainer to remove|Update the first redirect/);
+
+  for (const control of [
+    { ...row, raw_finding: {} },
+    { ...row, raw_finding: { ...row.raw_finding, non_scoring: false } },
+    { ...row, evidence_status: "needs_verification" },
+    { ...row, raw_finding: { ...row.raw_finding, redirect_fetch_evidence: { classification: "redirect_destination_unusable", final_status: 404 } } },
+  ]) {
+    const [regular] = prepareCustomerPageRecommendations({ ...record, recommendations: [control] });
+    assert.match(buildRepairCard(regular).whatToChange, /^Update the first redirect/);
+  }
+});
+
+test("signed limited results show optional-only and mixed locale redirects on the actual repair surfaces", async () => {
+  const { prepareCustomerPageRecommendations, RepairWorkSurface, FixRow } = module.exports;
+  const optional = {
+    fix_id: "locale", rule: "redirect_chain", issue_title: "Optional shortcut to the language homepage",
+    priority: "low", evidence_status: "confirmed", page_url: "https://example.test/", affected_pages: ["https://example.test/"],
+    raw_finding: { non_scoring: true, score_impact: 0, redirect_fetch_evidence: {
+      requested_url: "https://example.test/", final_url: "https://www.example.test/fr/",
+      classification: "redirect_to_usable_page", final_status: 200, html_parse_ok: true, noindex: false } },
+  };
+  const urgent = { fix_id: "urgent", rule: "404_error", issue_title: "Repair broken page",
+    priority: "high", evidence_status: "confirmed", page_url: "https://example.test/broken" };
+  for (const items of [[optional], [optional, urgent]]) {
+    const snapshot = buildLimitedResultSnapshot({
+      identity: { scan_id: "limited", owner_user_id: "owner", request_id: "request", attempt_count: 1 },
+      scan: { page_cap: 500, scan_mode: "standard_500", pipeline_mode: "staged", website_url: optional.page_url },
+      review: { scan_status: "limited", recommendations: items }, now: "2026-01-01T00:00:00Z",
+    });
+    const key = "offline-limited-report";
+    const proof = await createLimitedResultProof(snapshot, key);
+    const verified = await verifyLimitedResultProof(snapshot, key, proof);
+    assert.equal(verified, true);
+    const rows = limitedRowsFromSnapshot(snapshot, { fixListId: "list", proof });
+    const result = buildCustomerProjection({ run: rows.scanRun, fixList: rows.fixList, fixItems: rows.fixItems,
+      fullAccess: true, authorityVerified: false, resultIntegrityVerified: verified });
+    const scanRecord = { ...rows.scanRun, top_fix_ids: result.top_fix_ids, result_integrity_verified: verified,
+      recommendations: result.fixItems };
+    const visible = prepareCustomerPageRecommendations(scanRecord);
+    const cards = visible.map(row => buildRepairCard(row));
+    const legacy = buildRepairWorkSurfacePresentation({ snapshotItems: visible, visibleItems: visible, scan: scanRecord });
+    assert.equal(legacy.presentation.canonical, false);
+    const normalPage = render(RepairWorkSurface, { ...legacy, renderRow: ({ item }) => React.createElement(FixRow, { item, embedded: true }) });
+    assert.match(normalPage, /You can keep the current redirects/);
+    if (items.length === 1) assert.match(normalPage, /Findings to review/);
+    else {
+      const urgentTitle = visible.find(fix => fix.fix_id === "urgent" || fix.id === "urgent").title;
+      const urgentPosition = normalPage.indexOf(urgentTitle);
+      const optionalPosition = normalPage.indexOf(optional.issue_title);
+      assert.ok(urgentPosition >= 0 && optionalPosition > urgentPosition, "checked-page repairs show the signed urgent action first");
+    }
+    const surface = render(CustomerCanonicalRepairs, { scanRecord, customerRepairCards: cards });
+    if (items.length === 1) {
+      assert.deepEqual(result.top_fix_ids, []);
+      assert.match(surface, /Findings to review/);
+      assert.doesNotMatch(surface, /Start here|Start with/);
+      const stale = render(CustomerCanonicalRepairs, { scanRecord: { ...scanRecord, top_fix_ids: ["locale"] }, customerRepairCards: cards });
+      assert.doesNotMatch(stale, /Start here|Start with/);
+    } else {
+      assert.deepEqual(result.top_fix_ids, ["urgent"]);
+      const disclosure = surface.indexOf("See all 2 fixes");
+      assert.ok(disclosure > 0);
+      assert.match(surface.slice(0, disclosure), /Start with this fix/);
+      assert.doesNotMatch(surface.slice(0, disclosure), /Optional shortcut|You can keep/);
+      assert.match(surface.slice(disclosure), /Optional shortcut/);
+      assert.doesNotMatch(surface.slice(disclosure), /Start here|Start with/);
+    }
+  }
+});
 
 test("server priorities lead the results and all original fixes remain behind a collapsed disclosure", () => {
   const cards = ["a", "b", "c", "d"].map((fixId, index) => ({

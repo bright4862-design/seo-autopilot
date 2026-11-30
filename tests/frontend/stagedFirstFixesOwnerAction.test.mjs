@@ -204,3 +204,24 @@ test("an owner task cannot replace a confirmed urgent repair for the same templa
   ];
   for (const select of [readerTopFixIds, writerTopFixIds]) assert.deepEqual(select(fixes), ["urgent"]);
 });
+
+test("only verified v5 report evidence makes a working redirect optional in the limited shortlist", () => {
+  const destination = { classification: "redirect_to_usable_page", final_status: 200 };
+  const optional = { fix_id: "entry", rule: "redirect_chain", priority: "low", evidence_status: "confirmed",
+    issue_title: "Optional shortcut to the language homepage", action_priority: "review", evidence_class: "opportunity",
+    raw_finding: { non_scoring: true, redirect_fetch_evidence: destination } };
+  function top(fix, version) {
+    return withFirstFixes({ result_integrity_verified: true, fixItems: [fix] },
+      { page_cap: 500, result_integrity_version: version }).top_fix_ids;
+  }
+  const v5 = "standard_limited_result_integrity_v5_report_evidence";
+  assert.deepEqual(top(optional, v5), []);
+  for (const fix of [
+    { ...optional, raw_finding: {} },
+    { ...optional, raw_finding: { non_scoring: false, redirect_fetch_evidence: destination } },
+    { ...optional, raw_finding: { non_scoring: true, redirect_fetch_evidence: { ...destination, final_status: 404 } } },
+    { ...optional, raw_finding: { non_scoring: true, redirect_fetch_evidence: { ...destination, classification: "access_limited" } } },
+    { ...optional, rule: "404_error" },
+  ]) assert.deepEqual(top(fix, v5), ["entry"]);
+  assert.deepEqual(top(optional, "standard_limited_result_integrity_v4_focused_scope_effective_path"), ["entry"]);
+});

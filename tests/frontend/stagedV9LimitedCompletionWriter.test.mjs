@@ -4,6 +4,8 @@ import test from "node:test";
 import ts from "typescript";
 import { buildLimitedResultSnapshot, verifyLimitedResultProof } from "../../base44/functions/getCustomerScanResultV9/limitedResultIntegrity.js";
 
+import { topFixIds as authorityTopFixIds } from "../../base44/functions/persistDurableScanAuthorityV9/firstFixes.js";
+
 const packageUrl = new URL("../../base44/functions/persistLimitedScanResultV9/", import.meta.url);
 const modulePaths = [
   "./scanLimits.js", "./workerEnvelope.js", "./workerRuntime.js", "./generatedReleaseContract.js",
@@ -133,7 +135,7 @@ function writerFixture(scanOverrides = {}, coordinator = null) {
     get run() { return structuredClone(run); },
     alterRun(fields) { Object.assign(run, fields); },
     alterList(fields) { Object.assign(fixList, fields); },
-    alterItem(fields) { Object.assign(fixItems[0], fields); },
+    alterItem(fields, fixId = fixItems[0]?.fix_id) { Object.assign(fixItems.find(item => item.fix_id === fixId), fields); },
     async reopen({ caller = identity.owner_user_id, paid = true } = {}) {
       const email = "fixture@example.test";
       const access = {
@@ -345,6 +347,70 @@ test("V9 limited persistence seals the unconfirmed target cooldown with the save
   const replay = await fixture.post(input);
   assert.equal(replay.body.replayed, true);
   assert.equal(replay.body.scanRun.result_integrity_proof, run.result_integrity_proof);
+});
+
+test("saved limited shortlists keep a confirmed non-scoring locale shortcut out of immediate repairs", async () => {
+  const scope = { scan_mode: "standard_150", page_cap: 150 };
+  const origin = "https://example.test/";
+  const end = "https://www.example.test/fr/";
+  const optional = {
+    fix_id: "locale-entry", rule: "redirect_chain", priority: "low", evidence_status: "confirmed",
+    issue_title: "Optional shortcut to the language homepage", page_url: origin, affected_pages: [origin],
+    action_priority: "review", evidence_class: "opportunity", non_scoring: true, score_impact: 0,
+    redirect_fetch_evidence: { requested_url: origin, final_url: end, final_status: 200,
+      classification: "redirect_to_usable_page", html_parse_ok: true, noindex: false,
+      redirect_chain: [origin, "https://www.example.test/", end] },
+  };
+  const urgent = { fix_id: "broken-page", rule: "404_error", priority: "high", evidence_status: "confirmed",
+    issue_title: "Repair the broken page", action_priority: "fix_first" };
+  const realChain = { ...optional, non_scoring: false, score_impact: 4, action_priority: "important" };
+  for (const [fixes, expected] of [
+    [[optional], []], [[optional, urgent], [urgent.fix_id]], [[realChain], [realChain.fix_id]],
+  ]) {
+    const fixture = writerFixture({ ...scope, website_url: origin, normalized_domain: identity.normalized_domain });
+    const input = await envelope(readyAt, { ...scope, pages_found: 150 }, { recommendations: fixes });
+    assert.equal((await fixture.post(input)).status, 200);
+    const report = await fixture.reopen();
+    assert.equal(report.status, 200);
+    assert.equal(report.body.result_integrity_verified, true);
+    assert.deepEqual(report.body.top_fix_ids, expected);
+    assert.equal(report.body.fixItems.length, fixes.length);
+    const redirect = report.body.fixItems.find(fix => fix.fix_id === optional.fix_id);
+    assert.equal(redirect.raw_finding.non_scoring, fixes[0].non_scoring);
+    assert.deepEqual(authorityTopFixIds(fixes), expected);
+    fixture.alterItem({ action_priority: "fix_first", evidence_class: "confirmed_problem", who_can_do_this: "owner" }, redirect.fix_id);
+    const extraFields = await fixture.reopen();
+    assert.equal(extraFields.body.result_integrity_verified, true);
+    assert.deepEqual(extraFields.body.top_fix_ids, expected);
+    fixture.alterItem({ raw_finding: { ...redirect.raw_finding, non_scoring: !fixes[0].non_scoring } }, redirect.fix_id);
+    const tampered = await fixture.reopen();
+    assert.notEqual(tampered.body.result_integrity_verified, true);
+  }
+});
+
+test("historical V1 through V4 limited proofs do not trust later optional redirect fields", async () => {
+  const { createLimitedResultProof, limitedRowsFromSnapshot, ...versions } = modules["./limitedResultIntegrity.js"];
+  const { buildCustomerProjection } = readerModules["./projection.js"];
+  const fix = { fix_id: "plain-chain", rule: "redirect_chain", priority: "low", evidence_status: "confirmed",
+    issue_title: "Optional shortcut to the language homepage", page_url: "https://example.test/" };
+  const injected = { non_scoring: true, redirect_fetch_evidence: { classification: "redirect_to_usable_page", final_status: 200 } };
+  const data = await envelope(readyAt, {}, { recommendations: [fix] });
+  for (const version of [versions.LIMITED_RESULT_INTEGRITY_VERSION_V1, versions.LIMITED_RESULT_INTEGRITY_VERSION_V2,
+    versions.LIMITED_RESULT_INTEGRITY_VERSION_V3, versions.LIMITED_RESULT_INTEGRITY_VERSION_V4]) {
+    const args = { identity, scan: data.scan, review: data.review, now: readyAt, version };
+    const original = buildLimitedResultSnapshot(args);
+    const proof = await createLimitedResultProof(original, key);
+    const replay = buildLimitedResultSnapshot({ ...args, review: { ...data.review,
+      recommendations: [{ ...fix, action_priority: "review", raw_finding: injected }] } });
+    assert.deepEqual(replay, original);
+    assert.equal(await verifyLimitedResultProof(replay, key, proof), true);
+    const rows = limitedRowsFromSnapshot(replay, { fixListId: "historical-list", proof });
+    const projected = buildCustomerProjection({ run: rows.scanRun, fixList: rows.fixList,
+      fixItems: rows.fixItems.map(item => ({ ...item, raw_finding: injected, action_priority: "review" })),
+      fullAccess: true, resultIntegrityVerified: true, authorityVerified: false });
+    assert.equal(projected.fixItems[0].raw_finding.non_scoring, undefined);
+    assert.deepEqual(projected.top_fix_ids, [fix.fix_id]);
+  }
 });
 
 test("Standard 150 limited replay reopens through the independent customer handler without exposing private proof", async () => {

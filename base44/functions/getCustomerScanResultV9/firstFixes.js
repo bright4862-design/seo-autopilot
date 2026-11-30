@@ -1,3 +1,5 @@
+import { LIMITED_RESULT_INTEGRITY_VERSION } from "./limitedResultIntegrity.js";
+
 /** Select a short, varied first screen from the server's existing priority order. */
 const id = fix => String(fix?.fix_id || fix?.issue_id || fix?.id || "");
 const root = fix => String(fix?.root_cause_id || fix?.raw_finding?.root_cause_id || fix?.rule || "");
@@ -68,11 +70,16 @@ export function topFixIds(fixes = [], { handoff } = {}) {
 
 export function withFirstFixes(projection, run = {}, verifiedItems = []) {
   if (run.page_cap !== undefined && projection.result_integrity_verified && !projection.authority_verified) {
-    // Limited seals bind evidence status, priority and rule. They omit Stage 3
-    // ranks, action bands and owner assignments.
-    const fixes = (projection.fixItems || []).map(({ fix_id, rule, priority, evidence_status }) => ({
-      fix_id, rule, priority, evidence_status,
-    }));
+    // Only v5 binds the report's raw redirect evidence. Older seals cover
+    // priority, rule and evidence status, but cannot attest this exception.
+    const hasReportEvidence = run.result_integrity_version === LIMITED_RESULT_INTEGRITY_VERSION;
+    const fixes = (projection.fixItems || []).filter(fix => {
+      const raw = fix.raw_finding;
+      const destination = raw?.redirect_fetch_evidence;
+      return !(hasReportEvidence && fix.rule === "redirect_chain" && fix.evidence_status === "confirmed"
+        && raw?.non_scoring === true && destination?.classification === "redirect_to_usable_page"
+        && destination.final_status === 200);
+    }).map(({ fix_id, rule, priority, evidence_status }) => ({ fix_id, rule, priority, evidence_status }));
     fixes.sort((left, right) => (limitedPriority.get(left.priority) ?? 4) - (limitedPriority.get(right.priority) ?? 4));
     return { ...projection, top_fix_ids: topFixIds(fixes) };
   }

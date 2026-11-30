@@ -330,7 +330,7 @@ export function buildFixListPresentation(snapshotItems = [], options = {}) {
   const legacySections = !canonical && !unsupported && visibleItems.length > 0
     ? [{
       key: "legacy_prioritized",
-      label: "Prioritized repairs",
+      label: options.reviewOnly ? "Findings to review" : "Prioritized repairs",
       rows: visibleItems.map(presentationRow),
       hiddenRows: [],
       hiddenCount: 0,

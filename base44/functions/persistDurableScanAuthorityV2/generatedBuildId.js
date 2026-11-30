@@ -2,4 +2,4 @@
 // SHA-256 package identity for base44/functions/persistDurableScanAuthorityV2.
 // Every regular package file is covered except generatedBuildId.js itself.
 
-export const FUNCTION_BUILD_ID = "f75805a09f2e4789cf8955d0b26532c52cfa9c91bdfa4dae3084bcb35124d378";
+export const FUNCTION_BUILD_ID = "3a0baf3147b708e3a4a12067bca8d1844c46dec4421a1f0ac7a1631a85fa632e";

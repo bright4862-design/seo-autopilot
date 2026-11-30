@@ -2,4 +2,4 @@
 // SHA-256 package identity for base44/functions/durableScanWorkerControl.
 // Every regular package file is covered except generatedBuildId.js itself.
 
-export const FUNCTION_BUILD_ID = "15413c75ba97ad58b4ea6a01c31428a6b4b1039d7666257afe802ff9d957b54a";
+export const FUNCTION_BUILD_ID = "0a59a5bf9e018d38e3ce43f713de6f0e4efbe028c90a410f71f2b35e51b68035";

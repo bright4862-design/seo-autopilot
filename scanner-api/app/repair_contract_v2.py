@@ -13,6 +13,7 @@ import re
 from typing import Any
 from urllib.parse import urlparse
 
+from .canonical_validation import attest_canonical_redirect_repairs
 from .observability import emit
 from .missing_h1_contract import build_missing_h1_comparison_evidence
 from .repair_identity import annotate_repair_identity
@@ -861,6 +862,7 @@ def apply_canonical_repair_contract(
         })
 
     canonical_items = _group_canonical_repairs(pre_group_items, pages, **identity_context)
+    attest_canonical_redirect_repairs(canonical_items, pages, **identity_context)
     if identity_version:
         canonical_items = sort_calibrated_repairs(canonical_items)
     for rank, item in enumerate(canonical_items, start=1):

@@ -2,4 +2,4 @@
 // SHA-256 package identity for base44/functions/ownerScanDebugControl.
 // Every regular package file is covered except generatedBuildId.js itself.
 
-export const FUNCTION_BUILD_ID = "368b2c764e769486578ce6b56b9fb1f32ed66f8e4d01cccc5cc622bf728f319b";
+export const FUNCTION_BUILD_ID = "3eb2ce04f85f9af96f80e1a6e7a5b05deef494af337c7c2a1c0a334d41a6610f";

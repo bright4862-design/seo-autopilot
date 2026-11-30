@@ -2,4 +2,4 @@
 // SHA-256 package identity for base44/functions/persistLimitedScanResultV6.
 // Every regular package file is covered except generatedBuildId.js itself.
 
-export const FUNCTION_BUILD_ID = "919a9f68b7dd0374678199fab19f5a695493386986e27bea57115e49759bb310";
+export const FUNCTION_BUILD_ID = "8c1cc42dc04720e8389f1ad00c017cc6db96368adeba705d203b3b90ed536c48";

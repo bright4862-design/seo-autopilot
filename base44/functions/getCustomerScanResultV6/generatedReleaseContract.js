@@ -3,7 +3,7 @@
 // Run that generator after changing either input; CI fails on drift.
 
 export const RELEASE_CONTRACT_SCHEMA_VERSION = "beta_crawler_revision_v1";
-export const RELEASE_FINGERPRINT = "22526f0da5f2fbac";
+export const RELEASE_FINGERPRINT = "ba873e7771cf5e49";
 export const RELEASE_STATUS = "candidate";
 export const RELEASE_COMPONENT_VERSIONS = Object.freeze({
   "acceptance_evidence_version": "standard150_acceptance_evidence_v2_aggregate_rss_fail_closed",
@@ -12,7 +12,7 @@ export const RELEASE_COMPONENT_VERSIONS = Object.freeze({
   "artifact_filter_version": "artifact_filter_v4_wordpress_route_noise",
   "authority_seal_version": "scan_evidence_hmac_sha256_v1",
   "canonical_href_resolution_version": "canonical_href_resolution_v3_published_route_identity",
-  "canonical_target_evidence_version": "canonical_target_evidence_v3_declared_request_path",
+  "canonical_target_evidence_version": "canonical_target_evidence_v4_exact_first_hop",
   "count_copy_version": "count_copy_v2_agreeing_verbs",
   "coverage_authority_evidence_version": "coverage_authority_evidence_v2_authoritative",
   "coverage_authority_version": "coverage_authority_v1_shared_decision",

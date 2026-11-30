@@ -1676,6 +1676,9 @@ PY
   if [[ -n "$LEGACY_ACCESS" ]]; then
     LEGACY_ACCESS_PREFLIGHT="$(verify_approved_legacy_access)"
   fi
+  if [[ -n "$ACCEPTANCE_LAUNCHER_BUILD_ID" ]]; then
+    EXPECTED_SOURCE_SHA="$SOURCE_SHA" bash "$REPO_ROOT/scripts/verify-base44-site.sh" --published-pilot PUBLISHED_PILOT || return $?
+  fi
   call_barrier_operator acceptance_only "$ADMISSION_BARRIER_ACCEPTANCE_PATH"
   parse_barrier_response acceptance_only
   [[ "$BARRIER_MODE" == "acceptance_only" ]] \
@@ -1710,6 +1713,7 @@ operate_published_500_pilot() {
     [[ "$ACCEPTANCE_SOURCE_SHA" == "$SOURCE_SHA" ]] || return 1
     require_confirmation "START-PUBLISHED-500-PILOT:${SOURCE_SHA}:${BARRIER_EXPECTED_GENERATION}:${ACCEPTANCE_COHORT_ID}:${ACCEPTANCE_LAUNCHER_BUILD_ID}"
     require_drain_plane_live
+    EXPECTED_SOURCE_SHA="$SOURCE_SHA" bash "$REPO_ROOT/scripts/verify-base44-site.sh" --published-pilot PAID_PILOT || return $?
   else
     require_confirmation "HOLD-PUBLISHED-500-PILOT:${SOURCE_SHA}:${BARRIER_EXPECTED_GENERATION}:${ACCEPTANCE_COHORT_ID}"
   fi
